@@ -75,10 +75,10 @@ A plugins Changeset takes its deterministic results in this order:
 2. Make the version commit `## GitHub PR version finalization` states, where the changeset lies within the distribution boundary.
 3. Run `just check` once, under `spx orchestration lock`, on that exact clean committed head. It selects the full surface itself where a changed path calls for one.
 4. Push that head.
-5. Take the pull request's Quality Gate run, the `check` job CI runs on the pushed head through `just check-full`, as the changeset's full run that gates the merge, in place of a local `just check-full`. No plugins Changeset runs `just check-full` locally.
+5. Take the pull request's Quality Gate run, the `check` job CI runs on the pushed head through `just check-full`, as the changeset's full run, which `MERGE_READINESS` reads among its required checks, in place of a local `just check-full`. No plugins Changeset runs `just check-full` locally.
 6. Have the Plugins Advisor review that same head before the merge.
 
-Any change after the local `just check` invalidates it, together with the affected agentic gates, and repeats the order from step 1. Never run a gate inside an agent or concurrently with another heavy command.
+Any change after the local `just check` invalidates it, together with every Auditor and Reviewer verdict on the earlier head, and repeats the order from step 1. Never run `just check` inside a subagent, or concurrently with another heavy command.
 
 ## GitHub PR version finalization
 
