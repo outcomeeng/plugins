@@ -40,7 +40,7 @@
 
 - **What happened:** Claude promoted a cheap local test to a heavier level automatically because it used a filesystem, subprocess, browser, or runner label.
 - **Why it failed:** Runner identity and dependency category replaced measured execution pain, availability, safety, determinism, and observability.
-- **How to avoid:** Classify level from operational reality. Temporary files and standard local tools remain `L1` when cheap and dependable; remote or credentialed systems remain `L3` regardless of runner.
+- **How to avoid:** Classify level from operational reality. A temporary file, a file write, Git, or any process places a test at `L2`, however cheap; remote or credentialed systems remain `L3` regardless of runner.
 
 **Property syntax wrapped a constant domain**
 
