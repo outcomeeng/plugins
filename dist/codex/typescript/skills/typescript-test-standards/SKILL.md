@@ -457,11 +457,11 @@ test("API returns flag-gated payload", async () => {
 
 <reference_guides>
 
-| File                                                   | When to read                                                  |
-| ------------------------------------------------------ | ------------------------------------------------------------- |
-| `${SKILL_DIR}/references/l1-patterns.md`               | Writing pure function or typed factory tests                  |
-| `${SKILL_DIR}/references/exception-implementations.md` | Implementing a Stage 5 exception from `/test`                 |
-| `${SKILL_DIR}/references/l2-patterns.md`               | Writing tests that require real infrastructure (Docker, etc.) |
+| File                                                   | When to read                                                                                                |
+| ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- |
+| `${SKILL_DIR}/references/l1-patterns.md`               | Writing pure function or typed factory tests                                                                |
+| `${SKILL_DIR}/references/exception-implementations.md` | Implementing a Stage 5 exception from `/test`                                                               |
+| `${SKILL_DIR}/references/l2-patterns.md`               | Writing tests that cross a local boundary: temp dirs, processes, Git, Docker, browsers, or product binaries |
 
 </reference_guides>
 

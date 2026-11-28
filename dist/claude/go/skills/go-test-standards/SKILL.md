@@ -311,7 +311,7 @@ Use the product property harness for universal invariants. The harness runs the 
 
 That split is exact: the harness owns everything about *how many* cases run and *which* seed produced a failure, and the closure owns *what makes a case pass*. A harness signature that accepts the encode and decode functions and fails inside itself moves the invariant out of the test and fails the seam.
 
-Use the toolchain as the oracle for compile-time guarantees. The executed test runs `go vet` or `go build` on an inert fixture package under `internal/testinfra/fixtures/testdata/` and asserts on the diagnostic the toolchain reports; the compiler is an oracle outside the product, and inverting the claim changes only the test. Both patterns are worked in `${CLAUDE_SKILL_DIR}/references/level-1.md`.
+Use the toolchain as the oracle for compile-time guarantees. The executed test runs `go vet` or `go build` on an inert fixture package under `internal/testinfra/fixtures/testdata/` and asserts on the diagnostic the toolchain reports; the compiler is an oracle outside the product, and inverting the claim changes only the test. The property pattern is worked in `${CLAUDE_SKILL_DIR}/references/level-1.md`, and the compile-time pattern, which starts the toolchain, in `${CLAUDE_SKILL_DIR}/references/level-2.md`.
 </property_and_compile_time_patterns>
 
 <level_2_patterns>
@@ -367,7 +367,7 @@ Do not require `spx validation literal` for Go tests. The literal validator is T
 The skill body states the rules; the reference files carry the only worked examples for every level.
 
 - `${CLAUDE_SKILL_DIR}/references/level-1.md` - the worked pure-function, dependency-seam, recorder, and property examples
-- `${CLAUDE_SKILL_DIR}/references/level-2.md` - the worked installed-binary, database-adapter, and containerized collaborator examples
+- `${CLAUDE_SKILL_DIR}/references/level-2.md` - the worked tempdir, compile-time, installed-binary, database-adapter, and containerized collaborator examples
 - `${CLAUDE_SKILL_DIR}/references/level-3.md` - the worked remote API, sandboxed CLI, and browser workflow examples, with credentials, isolation, and cleanup
 
 </reference_guides>
