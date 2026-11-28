@@ -59,6 +59,7 @@ from outcomeeng.validation.selected_gate import (
     PATH_CATEGORY_PATTERNS,
     RESULT_PLUGIN_MODULE,
     ROOT_README_PATH,
+    INTERPRETER_VERSION_ARGV,
     GitDiscoveryError,
     InfrastructureIndexRequired,
     PathCategory,
@@ -68,6 +69,7 @@ from outcomeeng.validation.selected_gate import (
     build_selected_gate_plan,
     governed_by_decision_record,
     node_directory,
+    parse_pytest_interpreter,
     render_plan,
 )
 from outcomeeng_testing.generators.gate import (
@@ -694,6 +696,24 @@ def test_a_run_records_its_outcome_and_every_named_input() -> None:
     assert record.inputs.path_set == path_set_hash(repository.listing)
     assert dict(record.inputs.environment) == repository.environment
     assert record.blockers == ()
+
+
+def test_the_gate_reads_the_version_and_environment_of_the_pytest_interpreter() -> None:
+    # The record holds what the pytest process sees, so the gate compares the
+    # report of the interpreter the pytest step runs under, never its own.
+    report = (
+        '{"version": "3.14.2 (main)", '
+        '"environ": {"PATH": "/repo/.venv/bin:/usr/bin", "SPX_SAMPLE": "1"}}'
+    )
+
+    parsed = parse_pytest_interpreter(report)
+
+    launcher = PYTEST_ARGV[: PYTEST_ARGV.index("-m")]
+    assert INTERPRETER_VERSION_ARGV[: len(launcher)] == launcher
+    assert parsed is not None
+    assert parsed.version == "3.14.2 (main)"
+    assert recorded_environment(parsed.environ)["PATH"] == "/repo/.venv/bin:/usr/bin"
+    assert parse_pytest_interpreter("3.14.2") is None
 
 
 def test_a_cached_import_adds_the_footprint_of_its_first_import() -> None:

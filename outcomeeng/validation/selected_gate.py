@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import fnmatch
+import json
 import importlib.util
-import os
 import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -105,12 +105,14 @@ CHECK_PYTEST_ARGV: Final = (*LOCAL_PYTEST_ARGV, *RESULT_PLUGIN_ARGV)
 PYTEST_IGNORE_OPTION: Final = "--ignore"
 REUSED_LABEL: Final = "reused"
 TOUCHED_L2_LABEL: Final = "l2"
-# The interpreter that runs the pytest step reports the version a record
-# holds; the gate itself may run under another one.
+# The interpreter that runs the pytest step reports the version and the
+# environment a record holds; the gate itself may run under another
+# interpreter, and the command that starts pytest changes the environment.
 INTERPRETER_VERSION_ARGV: Final = (
     *PYTEST_ARGV[: PYTEST_ARGV.index("-m")],
     "-c",
-    "import sys; sys.stdout.write(sys.version)",
+    "import json, os, sys; "
+    "sys.stdout.write(json.dumps({'version': sys.version, 'environ': dict(os.environ)}))",
 )
 INTERPRETER_VERSION_TIMEOUT_SECONDS: Final = 60
 # A Node directory carries an Index, a slug, and a kind suffix; the 3.x kinds
@@ -929,19 +931,18 @@ def store_reuse_lookup(
     repo: Path,
     *,
     runner: GitRunner = run_git_command,
-    interpreter_version: Callable[[Path], str | None] | None = None,
-    environ: Mapping[str, str] | None = None,
+    interpreter_facts: Callable[[Path], PytestInterpreter | None] | None = None,
 ) -> ReuseLookup:
     """Return the reuse decision over the worktree pool's result store.
 
-    Outside Git, or when the pytest interpreter reports no version, nothing
-    is reused.
+    Outside Git, or when the pytest interpreter reports no version and
+    environment, nothing is reused.
     """
 
     facts = repository_facts(repo, runner=runner)
     if facts is None:
         return _no_reuse
-    interpreter = (interpreter_version or pytest_interpreter_version)(repo)
+    interpreter = (interpreter_facts or pytest_interpreter)(repo)
     if interpreter is None:
         return _no_reuse
     names = tuple(DirectoryStoreFiles(facts.store_directory).names())
@@ -961,9 +962,9 @@ def store_reuse_lookup(
         return hashes[path]
 
     current = CurrentInputs(
-        interpreter=interpreter,
+        interpreter=interpreter.version,
         path_set=path_set_hash(facts.path_set_listing),
-        environment=recorded_environment(os.environ if environ is None else environ),
+        environment=recorded_environment(interpreter.environ),
         file_hash=file_hash,
     )
 
@@ -996,8 +997,33 @@ class _ListedStoreFiles:
         self.files.replace(source, target)
 
 
-def pytest_interpreter_version(repo: Path) -> str | None:
-    """Return ``sys.version`` of the interpreter the pytest step runs under."""
+@dataclass(frozen=True)
+class PytestInterpreter:
+    """The version and environment of the interpreter the pytest step runs under."""
+
+    version: str
+    environ: Mapping[str, str]
+
+
+def parse_pytest_interpreter(output: str) -> PytestInterpreter | None:
+    """Parse the probe's report, or return None for output it does not hold."""
+
+    try:
+        data = json.loads(output)
+        version = data["version"]
+        environ = data["environ"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(version, str) or not isinstance(environ, dict):
+        return None
+    return PytestInterpreter(
+        version=version,
+        environ={str(key): str(value) for key, value in environ.items()},
+    )
+
+
+def pytest_interpreter(repo: Path) -> PytestInterpreter | None:
+    """Return the version and environment the pytest step's interpreter sees."""
 
     try:
         completed = run_captured(
@@ -1007,7 +1033,9 @@ def pytest_interpreter_version(repo: Path) -> str | None:
         )
     except OSError:
         return None
-    return completed.stdout if completed.returncode == 0 else None
+    if completed.returncode != 0:
+        return None
+    return parse_pytest_interpreter(completed.stdout)
 
 
 def resolve_full_gate_base_ref(repo: Path) -> str:
