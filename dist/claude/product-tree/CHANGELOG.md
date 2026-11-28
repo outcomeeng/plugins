@@ -10,6 +10,12 @@ A version missing below shipped without an entry. Read the gap as an absent entr
 
 An entry is written by the changeset that ships the change. A later changeset adds one only for a release its own diff modifies or reverses, and names that release's commit — the entry is then checkable against the diff carrying it. The entry covers that commit whole, because checkability comes from naming a commit a reader can open rather than from matching lines; a commit large enough that this reaches unfamiliar content is a commit whose entry belongs to whoever shipped it. Any other backfill reconstructs what a release's consumers needed from commits and diffs alone, which produces a guess, and a guess in this file is indistinguishable from a record. A gap not reachable that way stays open.
 
+## 0.115.22
+
+### Fixed
+
+- **`report_changes.py --priority-order` names Critical as the first Priority in its example.** The help text read `Blocker,Urgent,Normal,Deferred`, an order with no Critical, so a caller that passed it failed on every Change whose Priority is Critical. It now reads `Critical,Urgent,Normal,Deferred`, the values of the `outcomeeng` Priority field.
+
 ## 0.115.21
 
 ### Changed

@@ -312,7 +312,7 @@ def build_parser() -> argparse.ArgumentParser:
         Flag.PRIORITY_ORDER,
         required=True,
         help="Priority values from first to last, comma-separated "
-        "(for example Blocker,Urgent,Normal,Deferred)",
+        "(for example Critical,Urgent,Normal,Deferred)",
     )
     parser.add_argument(Flag.PRODUCT, help="keep only Changes with this Product")
     parser.add_argument(
