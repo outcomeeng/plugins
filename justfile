@@ -137,6 +137,10 @@ check:
 check-full:
     python3 -m outcomeeng.validation check-full
 
+# Report line and branch coverage of the first-party packages for the named test files, before and after a level rewrite
+coverage +targets:
+    uv run python -m pytest -p no:cacheprovider --cov=outcomeeng --cov=outcomeeng_evals --cov=outcomeeng_testing --cov-branch --cov-report=term-missing {{targets}}
+
 # Install lefthook git hooks
 hooks-install:
     lefthook install
