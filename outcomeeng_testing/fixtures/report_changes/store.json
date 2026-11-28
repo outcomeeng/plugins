@@ -1,7 +1,7 @@
 {
   "store": "example-org/example-changes",
   "priority_order": [
-    "Blocker",
+    "Critical",
     "Urgent",
     "Normal",
     "Deferred"
@@ -227,7 +227,7 @@
                       }
                     },
                     {
-                      "name": "Blocker",
+                      "name": "Critical",
                       "field": {
                         "name": "Priority"
                       }
@@ -1095,7 +1095,7 @@
       "product": "example-product",
       "maturity": "Executable",
       "lifecycle": "Claimed",
-      "priority": "Blocker",
+      "priority": "Critical",
       "holder": [
         "example-holder-b"
       ],

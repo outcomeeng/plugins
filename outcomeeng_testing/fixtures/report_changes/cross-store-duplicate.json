@@ -1,7 +1,7 @@
 {
   "store": "example-org/example-changes",
   "priority_order": [
-    "Blocker",
+    "Critical",
     "Urgent",
     "Normal",
     "Deferred"
