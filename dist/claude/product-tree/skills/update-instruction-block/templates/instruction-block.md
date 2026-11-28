@@ -221,9 +221,11 @@ Authorized plugins: instructions, frontend, hdl, prose, python, rust, go, produc
 
 ### Agent identity in generated artifacts
 
-**NEVER** name the agent identity in an operational artifact — a branch name, commit message, pull-request title or body, review comment, or authorship marker written into a product file. Describe the work, never who performed it. Exact filesystem paths, package and tool names, quoted command output, and operator-supplied text keep their required spelling.
+**NEVER** name the agent identity in an operational artifact — a branch name, commit message, pull-request title or body, review comment, or authorship marker written into a product file. Describe the work, never who performed it. Exact filesystem paths, package and tool names, and quoted command output keep their required spelling.
 
 **ALWAYS** confine that ban to operational artifacts. Authored guidance that documents Claude's behavior uses imperative voice or names Claude as its subject by design; stripping Claude from that guidance to satisfy this rule misapplies it rather than complying with it.
+
+**NEVER** quote or cite the Operator's words in any artifact, commit, comment, mail or report. State the decision, the rule or the result in your own words.
 
 ### Operator questions
 
