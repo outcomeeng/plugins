@@ -15,9 +15,9 @@ CAN run the deterministic gate steps that prove the current slice without spendi
 ### Scenarios
 
 - Given a harness module that imports a generator module and an executed test that imports only the harness, when the index is built, then the generator's reach includes that test ([test](tests/test_infrastructure_index.scenario.l1.py))
-- one-node-repair: Given a tree whose Nodes `a` and `b` each hold one `l1` and one `l2` test file, no result record, and a changeset that edits only the `l2` test file of `a`, when the selected gate plans, then its pytest step targets the two `l1` files and the `l2` file of `a`, and not the `l2` file of `b`
-- unchanged-rerun: Given a test file whose latest record passed and whose recorded inputs all read the same, when the selected gate plans again, then its pytest step leaves the file out and the plan names it as reused with the head commit and the time of the run that made the record
-- shared-record: Given a record that one worktree of a pool wrote for a test file, when the selected gate plans in another worktree of the pool whose inputs for that file read the same, then the plan reuses that record
+- [one-node-repair](tests/test_selected_gate.scenario.l1.py): Given a tree whose Nodes `a` and `b` each hold one `l1` and one `l2` test file, no result record, and a changeset that edits only the `l2` test file of `a`, when the selected gate plans, then its pytest step targets the two `l1` files and the `l2` file of `a`, and not the `l2` file of `b`
+- [unchanged-rerun](tests/test_selected_gate.scenario.l1.py): Given a test file whose latest record passed and whose recorded inputs all read the same, when the selected gate plans again, then its pytest step leaves the file out and the plan names it as reused with the head commit and the time of the run that made the record
+- [shared-record](tests/test_selected_gate.scenario.l1.py): Given a record that one worktree of a pool wrote for a test file, when the selected gate plans in another worktree of the pool whose inputs for that file read the same, then the plan reuses that record
 
 ### Properties
 

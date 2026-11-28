@@ -21,7 +21,7 @@ def test_import_statement_form_resolves_to_its_module_path(
     resolved = import_dependencies(
         case.source,
         importing_package=case.importing_package,
-        package=TEST_INFRASTRUCTURE_PACKAGE,
+        packages=(TEST_INFRASTRUCTURE_PACKAGE,),
         modules=case.modules,
     )
 

@@ -11,7 +11,6 @@ import pytest
 from outcomeeng.validation import (
     CHECK_RECIPES,
     L3_SKIP_ARGV,
-    LOCAL_CHECK_RECIPES,
     PREFLIGHT_STEPS,
     PYTEST_ARGV,
     RECIPE_CHECK,
@@ -19,29 +18,57 @@ from outcomeeng.validation import (
     RECIPE_TEST,
     RECIPE_VALIDATION,
     SUMMARY_PATH_LABEL,
+    VALIDATION_STEPS,
     Recipe,
     recipe_header,
 )
+from outcomeeng.validation._git import GitCommandResult
+from outcomeeng.validation._steps import EXECUTION_LEVEL_L1, EXECUTION_LEVEL_L2
 from outcomeeng.validation.infrastructure_index import (
+    InfrastructureIndex,
     InfrastructureReach,
-    index_test_infrastructure,
+    index_first_party,
+)
+from outcomeeng.validation.result_reuse import (
+    STORE_DIRECTORY_NAME,
+    InputTracker,
+    TraceFrame,
+    content_hash,
+    imported_module_names,
+    path_set_hash,
+    record_key_prefix,
+    recorded_environment,
+)
+from outcomeeng.validation.result_store import (
+    GIT_COMMON_DIR_ARGV,
+    GIT_HEAD_ARGV,
+    GIT_PATH_SET_ARGV,
+    repository_facts,
 )
 from outcomeeng.validation.selected_gate import (
     CHANGESET_BASE_LABEL,
+    CHECK_PYTEST_ARGV,
     FIRST_PARENT_BASE_REF,
     FULL_GATE_REASON,
     GIT_DISCOVERY_ERROR_PREFIX,
     GIT_DISCOVERY_FAILURE_EXIT_CODE,
     GIT_DISCOVERY_STDERR_LABEL,
     GIT_DISCOVERY_STDOUT_LABEL,
+    L1_TESTS_REASON,
     L3_SKIPPED_REASON,
     PATH_CATEGORY_PATTERNS,
-    TEST_REASON,
+    RESULT_PLUGIN_MODULE,
+    ROOT_README_PATH,
     GitDiscoveryError,
     InfrastructureIndexRequired,
     PathCategory,
+    ReuseLookup,
+    SelectedGatePlan,
     build_full_gate_plan,
     build_selected_gate_plan,
+    governed_by_decision_record,
+    node_directory,
+    render_plan,
 )
 from outcomeeng_testing.generators.gate import (
     SELECTED_GATE_FULL_GATE_PATH,
@@ -50,7 +77,6 @@ from outcomeeng_testing.generators.gate import (
     l3_fixture_files,
     path_from_pattern,
 )
-from outcomeeng_testing.harnesses import installation as installation_harness
 from outcomeeng_testing.harnesses.gate import (
     GIT_DISCOVERY_FAILURE_STDERR,
     GIT_DISCOVERY_FAILURE_STDOUT,
@@ -63,11 +89,37 @@ from outcomeeng_testing.harnesses.gate import (
     selected_gate_branch_discovery_argv,
     unrelated_validation_source_path,
 )
+from outcomeeng_testing.harnesses.gate import (
+    RecordingGitRunner,
+    selected_gate_reach_index,
+)
 from outcomeeng_testing.harnesses.infrastructure_index import (
     l3_reach_layout,
     reach_layout,
-    repository_reach,
     synthetic_repository,
+)
+from outcomeeng_testing.harnesses.level_selection import (
+    HEAD,
+    INTERPRETER_PREFIX,
+    INTERPRETER_VERSION,
+    LATER_RECORDED_AT,
+    NODE_ALPHA,
+    NODE_ALPHA_CHILD,
+    NODE_BETA,
+    OTHER_HEAD,
+    RECORDED_AT,
+    SAMPLE_READS,
+    MemoryStoreFiles,
+    absolute,
+    import_index,
+    level_tree,
+    memory_store,
+    module_path,
+    record_run,
+    reuse_of,
+    sample_frame,
+    sample_repository,
+    store_lookup,
 )
 from outcomeeng_testing.harnesses.l3_collection import (
     default_suite_fixture_paths,
@@ -87,8 +139,13 @@ from outcomeeng_testing.harnesses.real_agent_selection import (
 
 
 def _full_surface_steps(
-    recipes: tuple[Recipe, ...] = LOCAL_CHECK_RECIPES,
+    recipes: tuple[Recipe, ...] | None = None,
 ) -> tuple[tuple[str, ...], ...]:
+    # A full-surface `check` runs every validation step and one pytest step
+    # over the whole suite that loads the result-record plugin; `check-full`
+    # runs its recipes as declared.
+    if recipes is None:
+        return (*(step.argv for step in VALIDATION_STEPS), CHECK_PYTEST_ARGV)
     return tuple(step.argv for recipe in recipes for step in recipe.steps)
 
 
@@ -155,10 +212,11 @@ def test_a_full_gate_path_runs_the_complete_wrapper() -> None:
     run = run_check_observation(branch_path=SELECTED_GATE_FULL_GATE_PATH)
 
     assert run.exit_code == 0
-    assert run.spawn_calls == tuple(
-        step.argv
-        for recipe in LOCAL_CHECK_RECIPES
-        for step in (*PREFLIGHT_STEPS, *recipe.steps)
+    assert run.spawn_calls == (
+        *(step.argv for step in PREFLIGHT_STEPS),
+        *(step.argv for step in VALIDATION_STEPS),
+        *(step.argv for step in PREFLIGHT_STEPS),
+        CHECK_PYTEST_ARGV,
     )
     assert FULL_GATE_REASON in run.output
     assert recipe_header(RECIPE_VALIDATION) in run.output
@@ -173,7 +231,7 @@ def test_a_deleted_test_path_selects_no_pytest_run() -> None:
 
     assert run.exit_code == 0
     assert all(PYTEST_ARGV != call[: len(PYTEST_ARGV)] for call in run.spawn_calls)
-    assert TEST_REASON not in run.output
+    assert L1_TESTS_REASON not in run.output
 
 
 def test_git_discovery_failure_stops_before_any_spawn() -> None:
@@ -246,11 +304,11 @@ def test_no_changed_path_category_selects_an_l3_test(
         changed = (path, *sorted(l3_fixture_paths()))
         with synthetic_repository() as repo:
             local = build_selected_gate_plan(
-                changed, test_infrastructure=index_test_infrastructure(repo.root)
+                changed, test_infrastructure=index_first_party(repo.root)
             )
         full = build_full_gate_plan(changed)
 
-        for plan, recipes in ((local, LOCAL_CHECK_RECIPES), (full, CHECK_RECIPES)):
+        for plan, recipes in ((local, None), (full, CHECK_RECIPES)):
             assert not l3_fixture_paths() & plan_pytest_targets(plan), path
             assert all(
                 step.argv[: len(PYTEST_ARGV)] == PYTEST_ARGV
@@ -284,12 +342,8 @@ def test_a_node_local_reach_of_an_l3_test_selects_no_l3_target() -> None:
     )
 
 
-def test_a_shared_test_infrastructure_module_selects_the_full_surface_without_the_l3_tests() -> (
-    None
-):
-    reach = repository_reach(installation_harness.__file__)
-
-    plan = build_selected_gate_plan((reach.path,), test_infrastructure=reach.index)
+def test_a_full_gate_path_selects_the_full_surface_without_the_l3_tests() -> None:
+    plan = build_selected_gate_plan((SELECTED_GATE_FULL_GATE_PATH,))
 
     assert plan.full_gate is True
     assert plan_collected_files(plan) == (default_suite_fixture_paths(),)
@@ -301,12 +355,7 @@ def test_a_shared_test_infrastructure_module_selects_the_full_surface_without_th
 
 
 def test_widening_to_the_full_suite_removes_no_other_step() -> None:
-    with synthetic_repository() as repo:
-        layout = reach_layout(InfrastructureReach.SHARED, repo)
-        plan = build_selected_gate_plan(
-            (layout.changed_path,),
-            test_infrastructure=index_test_infrastructure(repo.root),
-        )
+    plan = build_selected_gate_plan((SELECTED_GATE_FULL_GATE_PATH,))
 
     assert plan.full_gate
     assert tuple(step.argv for step in plan.steps) == _full_surface_steps()
@@ -467,3 +516,335 @@ def test_every_pytest_step_of_check_full_loads_the_full_profile() -> None:
         _profile_options(argv) == (FULL_PROFILE_OPTION,)
         for argv in (*planned, *spawned)
     )
+
+
+# Level selection. The tree holds Nodes alpha, its child, and beta, each with
+# one l1, one l2, and one l3 file; each case names its own changed paths.
+TREE = level_tree()
+EVERY_L1 = TREE.level(EXECUTION_LEVEL_L1)
+EVERY_L2 = TREE.level(EXECUTION_LEVEL_L2)
+ALPHA_L2 = TREE.at(NODE_ALPHA, EXECUTION_LEVEL_L2)
+CHILD_L2 = TREE.at(NODE_ALPHA_CHILD, EXECUTION_LEVEL_L2)
+BETA_L2 = TREE.at(NODE_BETA, EXECUTION_LEVEL_L2)
+SKILL_SCRIPT_PATH = "src/plugins/sample/skills/sample/scripts/sample.py"
+SUBJECT_MODULE = "outcomeeng.sample.subject"
+HELPER_MODULE = "outcomeeng_testing.harnesses.sample"
+
+
+def _tree_plan(
+    changed: tuple[str, ...],
+    *,
+    reuse: ReuseLookup | None = None,
+    test_infrastructure: InfrastructureIndex | None = None,
+) -> SelectedGatePlan:
+    return build_selected_gate_plan(
+        changed,
+        test_files=TREE.paths,
+        test_infrastructure=test_infrastructure or selected_gate_reach_index(),
+        reuse=reuse or reuse_of(()),
+    )
+
+
+@pytest.mark.parametrize(
+    "changed",
+    (
+        (f"{NODE_BETA}/beta.md",),
+        (ROOT_README_PATH,),
+        (SKILL_SCRIPT_PATH,),
+        (SELECTED_GATE_FULL_GATE_PATH,),
+        (TREE.at(NODE_ALPHA, EXECUTION_LEVEL_L2),),
+    ),
+    ids=str,
+)
+def test_every_changeset_targets_every_l1_file_it_does_not_reuse(
+    changed: tuple[str, ...],
+) -> None:
+    reused = sorted(EVERY_L1)[:1]
+
+    fresh = _tree_plan(changed)
+    reusing = _tree_plan(changed, reuse=reuse_of(reused))
+
+    if fresh.full_gate:
+        assert plan_pytest_targets(fresh) == frozenset()
+        assert {f"--ignore={path}" for path in reused} <= plan_pytest_targets(reusing)
+    else:
+        assert EVERY_L1 <= plan_pytest_targets(fresh)
+        assert plan_pytest_targets(reusing) & EVERY_L1 == EVERY_L1 - set(reused)
+
+
+def test_an_empty_changeset_targets_no_l1_file() -> None:
+    assert plan_pytest_targets(_tree_plan(())) == frozenset()
+
+
+def test_the_l2_files_of_touched_nodes_run_and_no_other_l2_file() -> None:
+    plan = _tree_plan((f"{NODE_BETA}/beta.md",))
+    reusing = _tree_plan((f"{NODE_BETA}/beta.md",), reuse=reuse_of((BETA_L2,)))
+
+    assert plan_pytest_targets(plan) & EVERY_L2 == {BETA_L2}
+    assert plan_pytest_targets(reusing) & EVERY_L2 == frozenset()
+    assert [touch.test_file for touch in plan.l2_touches] == [BETA_L2]
+
+
+def test_a_spx_path_touches_its_deepest_node_and_each_descendant() -> None:
+    in_alpha = _tree_plan((f"{NODE_ALPHA}/ISSUES.md",))
+    in_child_tests = _tree_plan((TREE.at(NODE_ALPHA_CHILD, EXECUTION_LEVEL_L1),))
+    at_root = _tree_plan(("spx/plugins.product.md",))
+
+    assert (
+        node_directory(f"{NODE_ALPHA_CHILD}/tests/data/case.json") == NODE_ALPHA_CHILD
+    )
+    assert node_directory("spx/plugins.product.md") == "spx"
+    assert plan_pytest_targets(in_alpha) & EVERY_L2 == {ALPHA_L2, CHILD_L2}
+    assert plan_pytest_targets(in_child_tests) & EVERY_L2 == {CHILD_L2}
+    assert plan_pytest_targets(at_root) & EVERY_L2 == EVERY_L2
+
+
+def test_a_decision_record_touches_each_node_it_governs() -> None:
+    record = "spx/25-sample.adr.md"
+    governed = f"{NODE_BETA}/41-deep.enabler"
+
+    assert governed_by_decision_record(record, NODE_BETA)
+    assert governed_by_decision_record(record, governed)
+    assert not governed_by_decision_record(record, NODE_ALPHA)
+    assert not governed_by_decision_record(f"{NODE_ALPHA}/ISSUES.md", NODE_BETA)
+    assert not governed_by_decision_record(
+        f"{NODE_ALPHA}/40-inner.pdr.md", NODE_ALPHA_CHILD
+    )
+    assert governed_by_decision_record(
+        f"{NODE_ALPHA}/20-inner.pdr.md", NODE_ALPHA_CHILD
+    )
+
+
+def test_a_first_party_module_touches_the_nodes_whose_tests_import_it() -> None:
+    index = import_index(
+        test_imports={TREE.at(NODE_ALPHA, EXECUTION_LEVEL_L1): (HELPER_MODULE,)},
+        module_imports={HELPER_MODULE: (SUBJECT_MODULE,)},
+    )
+    unreached = "outcomeeng.sample.unreached"
+    index_with_unreached = import_index(
+        test_imports={TREE.at(NODE_ALPHA, EXECUTION_LEVEL_L1): (HELPER_MODULE,)},
+        module_imports={HELPER_MODULE: (SUBJECT_MODULE,), unreached: ()},
+    )
+
+    direct = _tree_plan((module_path(HELPER_MODULE),), test_infrastructure=index)
+    transitive = _tree_plan((module_path(SUBJECT_MODULE),), test_infrastructure=index)
+    untouched = _tree_plan(
+        (module_path(unreached),), test_infrastructure=index_with_unreached
+    )
+
+    for plan in (direct, transitive):
+        assert plan_pytest_targets(plan) & EVERY_L2 == {ALPHA_L2}
+    assert plan_pytest_targets(untouched) & EVERY_L2 == frozenset()
+
+
+@pytest.mark.parametrize(
+    "changed",
+    (
+        SKILL_SCRIPT_PATH,
+        "src/plugins/sample/skills/sample/SKILL.md",
+        "src/templates/sample.md",
+        "dist/claude/sample/skills/sample/SKILL.md",
+        ROOT_README_PATH,
+        "outcomeeng_testing/fixtures/sample.json",
+        "uv.lock",
+        "outcomeeng/validation/sample.py",
+    ),
+    ids=str,
+)
+def test_every_other_path_touches_every_node_that_holds_an_l2_file(
+    changed: str,
+) -> None:
+    plan = _tree_plan((changed,))
+
+    if plan.full_gate:
+        assert {touch.test_file for touch in plan.l2_touches} == EVERY_L2
+    else:
+        assert plan_pytest_targets(plan) & EVERY_L2 == EVERY_L2
+
+
+def test_a_run_records_its_outcome_and_every_named_input() -> None:
+    test_file = TREE.at(NODE_ALPHA, EXECUTION_LEVEL_L1)
+    repository = sample_repository(test_file)
+    frame = sample_frame()
+    frame.reads.update(
+        {
+            absolute("outcomeeng/__pycache__/cached.cpython-314.pyc"),
+            f"{INTERPRETER_PREFIX}/lib/os.py",
+            absolute("spx"),
+        }
+    )
+
+    record = record_run(repository, test_file, frame=frame)
+
+    assert record.outcome == "passed"
+    assert set(record.inputs.files) == {
+        *SAMPLE_READS,
+        "outcomeeng/cached.py",
+        test_file,
+        "uv.lock",
+        "pyproject.toml",
+        "conftest.py",
+        "spx/conftest.py",
+        f"{NODE_ALPHA}/conftest.py",
+        f"{NODE_ALPHA}/tests/conftest.py",
+    }
+    assert record.inputs.files["uv.lock"] == content_hash(b"version = 1\n")
+    assert record.inputs.files["conftest.py"] == content_hash(None)
+    assert record.inputs.interpreter == INTERPRETER_VERSION
+    assert record.inputs.path_set == path_set_hash(repository.listing)
+    assert dict(record.inputs.environment) == repository.environment
+    assert record.blockers == ()
+
+
+def test_a_cached_import_adds_the_footprint_of_its_first_import() -> None:
+    tracker = InputTracker()
+    first, second = TraceFrame(), TraceFrame()
+    tracker.push(first)
+    footprint = tracker.begin_import(SUBJECT_MODULE)
+    tracker.on_event("open", (absolute(module_path(SUBJECT_MODULE)), "rb", 0))
+    tracker.end_import(SUBJECT_MODULE, footprint)
+    tracker.pop(first)
+
+    tracker.push(second)
+    tracker.attribute_import(imported_module_names(SUBJECT_MODULE, ()))
+    tracker.on_event("open", (absolute("spx/data.json"), "w", 0))
+    tracker.pop(second)
+
+    assert absolute(module_path(SUBJECT_MODULE)) in first.reads
+    assert second.reads == {absolute(module_path(SUBJECT_MODULE))}
+    assert recorded_environment({"OUTCOMEENG_X": "1", "OTHER": "2"}) == {
+        "HOME": None,
+        "OUTCOMEENG_X": "1",
+        "PATH": None,
+        "TMPDIR": None,
+    }
+
+
+def test_a_passing_record_whose_inputs_read_the_same_is_reused_and_named() -> None:
+    test_file = TREE.at(NODE_ALPHA, EXECUTION_LEVEL_L1)
+    repository = sample_repository(test_file)
+    store = memory_store()
+    store.write(record_run(repository, test_file, head=OTHER_HEAD))
+
+    plan = _tree_plan((ROOT_README_PATH,), reuse=store_lookup(store, repository))
+    rendered = render_plan(plan)
+    repository.files["outcomeeng/subject.py"] += b"VALUE = 2\n"
+    changed = _tree_plan((ROOT_README_PATH,), reuse=store_lookup(store, repository))
+
+    assert test_file not in plan_pytest_targets(plan)
+    assert [item.test_file for item in plan.reused] == [test_file]
+    assert any(
+        test_file in line and OTHER_HEAD in line and RECORDED_AT in line
+        for line in rendered.splitlines()
+    )
+    assert test_file in plan_pytest_targets(changed)
+
+
+@pytest.mark.parametrize(
+    "event", ("subprocess.Popen", "os.exec", "os.posix_spawn", "os.spawn", "os.system")
+)
+def test_a_run_that_starts_a_process_is_never_reused(event: str) -> None:
+    test_file = TREE.at(NODE_ALPHA, EXECUTION_LEVEL_L1)
+    repository = sample_repository(test_file)
+    tracker = InputTracker()
+    frame = sample_frame()
+    tracker.push(frame)
+    tracker.on_event(event, ("git",))
+    tracker.pop(frame)
+    store = memory_store()
+    store.write(record_run(repository, test_file, frame=frame))
+
+    assert frame.processes == {event}
+    assert store_lookup(store, repository)(test_file) is None
+
+
+@pytest.mark.parametrize(
+    ("read", "reused"),
+    (
+        ("/elsewhere/data.json", False),
+        (absolute(".hypothesis/constants/sample"), False),
+        (f"{INTERPRETER_PREFIX}/lib/json/__init__.py", True),
+        (absolute("outcomeeng/__pycache__/subject.cpython-314.pyc"), True),
+        ("/elsewhere/__pycache__/other.cpython-314.pyc", True),
+    ),
+)
+def test_a_run_that_reads_an_ignored_or_outside_file_is_never_reused(
+    read: str, reused: bool
+) -> None:
+    test_file = TREE.at(NODE_ALPHA, EXECUTION_LEVEL_L1)
+    repository = sample_repository(test_file)
+    repository.files[".hypothesis/constants/sample"] = b"cache"
+    repository.ignored.add(".hypothesis/constants/sample")
+    frame = sample_frame()
+    frame.reads.add(read)
+    store = memory_store()
+    store.write(record_run(repository, test_file, frame=frame))
+
+    assert (store_lookup(store, repository)(test_file) is not None) is reused
+
+
+@pytest.mark.parametrize("outcome", ("failed", "skipped", "interrupted"))
+def test_a_result_other_than_passed_is_never_reused(outcome: str) -> None:
+    test_file = TREE.at(NODE_ALPHA, EXECUTION_LEVEL_L1)
+    repository = sample_repository(test_file)
+    store = memory_store()
+    store.write(record_run(repository, test_file))
+    store.write(
+        record_run(
+            repository, test_file, outcome=outcome, recorded_at=LATER_RECORDED_AT
+        )
+    )
+
+    assert store_lookup(store, repository)(test_file) is None
+
+
+def test_check_full_reads_and_writes_no_result_record() -> None:
+    # The result-record plugin is the one writer of a record, and only a
+    # `check` pytest step loads it; `check-full` plans and spawns none.
+    plan = build_full_gate_plan((SELECTED_GATE_FULL_GATE_PATH,))
+    run = run_full_check_observation(branch_path=unrelated_validation_source_path())
+
+    assert run.exit_code == 0
+    assert pytest_argvs(run.spawn_calls)
+    assert all(
+        RESULT_PLUGIN_MODULE not in argv
+        for argv in (*(step.argv for step in plan.steps), *run.spawn_calls)
+    )
+
+
+def test_the_store_lives_under_the_git_common_directory_outside_spx() -> None:
+    common = "/pool/plugins.git"
+    runner = RecordingGitRunner(
+        outputs={
+            GIT_COMMON_DIR_ARGV: GitCommandResult(returncode=0, stdout=f"{common}\n"),
+            GIT_HEAD_ARGV: GitCommandResult(returncode=0, stdout=f"{HEAD}\n"),
+            GIT_PATH_SET_ARGV: GitCommandResult(returncode=0, stdout="a\0b\0"),
+        }
+    )
+
+    facts = repository_facts(PurePosixPath("/pool/worktrees/one"), runner=runner)  # type: ignore[arg-type]
+
+    assert facts is not None
+    assert facts.store_directory.as_posix() == f"{common}/{STORE_DIRECTORY_NAME}"
+    assert ".spx" not in facts.store_directory.parts
+    assert facts.head == HEAD
+
+
+def test_each_record_is_renamed_into_place_under_its_content_key() -> None:
+    test_file = TREE.at(NODE_ALPHA, EXECUTION_LEVEL_L1)
+    repository = sample_repository(test_file)
+    files = MemoryStoreFiles()
+    store = memory_store(files)
+    first = record_run(repository, test_file)
+    repository.files["outcomeeng/subject.py"] += b"VALUE = 2\n"
+    second = record_run(repository, test_file)
+
+    first_name = store.write(first)
+    second_name = store.write(second)
+
+    assert files.operations[0][0] == "write"
+    assert files.operations[1] == ("replace", files.operations[0][1], first_name)
+    assert files.operations[0][1] != first_name
+    assert first_name.startswith(record_key_prefix(test_file))
+    assert first_name != second_name
+    assert set(files.contents) == {first_name, second_name}

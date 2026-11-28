@@ -4,22 +4,26 @@ from __future__ import annotations
 
 import fnmatch
 import importlib.util
+import os
+import re
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Final, Protocol, TextIO, cast
 
 from outcomeeng.validation._engine import run_check, run_recipe
 from outcomeeng.validation._git import GitCommandResult, GitRunner, run_git_command
 from outcomeeng.validation._model import ProcessSpawner, Recipe, Step
+from outcomeeng.validation._spawner import run_captured
 from outcomeeng.validation._steps import (
     ACTIONLINT_ARGV,
     CHECK_RECIPES,
-    LOCAL_CHECK_RECIPES,
+    EXECUTION_LEVEL_L2,
     LOCAL_PYTEST_ARGV,
+    LOCAL_TEST_RECIPE,
     EVAL_LINKS_ARGV,
     EVAL_PROMPTS_ARGV,
     FMT_CHECK_ARGV,
@@ -28,21 +32,41 @@ from outcomeeng.validation._steps import (
     L3_LEVEL,
     PREFLIGHT_STEPS,
     PYRIGHT_ARGV,
+    PYTEST_ARGV,
     RECIPE_CHECK,
     RUFF_CHECK_ARGV,
     RUFF_FORMAT_ARGV,
     SHELLCHECK_ARGV,
     SPX_MARKDOWN_ARGV,
     TEST_RECIPE,
+    VALIDATION_RECIPE,
     VALIDATION_STEPS,
     is_l3_test,
+    test_file_level,
 )
 from outcomeeng.validation.infrastructure_index import (
+    FIRST_PARTY_PACKAGES,
+    PRODUCT_TREE_ROOT,
+    PYTHON_SUFFIX,
     TEST_INFRASTRUCTURE_PACKAGE,
     InfrastructureIndex,
     InfrastructureReach,
-    index_test_infrastructure,
+    executed_test_paths,
+    first_party_package,
+    index_first_party,
+    node_for_test_path,
 )
+from outcomeeng.validation.result_reuse import (
+    CurrentInputs,
+    ResultStore,
+    Reuse,
+    content_hash,
+    path_set_hash,
+    record_key_prefix,
+    recorded_environment,
+    reusable_record,
+)
+from outcomeeng.validation.result_store import DirectoryStoreFiles, repository_facts
 
 RECIPE_CHECK_FULL: Final = "check-full"
 DEFAULT_BASE_REF: Final = "origin/main"
@@ -70,9 +94,43 @@ SKILL_REASON: Final = "plugin skill, shared fragment, or generated runtime chang
 INSTRUCTION_BLOCK_REASON: Final = "managed instruction-block source changed"
 EVAL_REASON: Final = "eval definition or producer changed"
 EVIDENCE_LINK_REASON: Final = "product-tree evidence link surface changed"
-TEST_REASON: Final = "changed python assertion tests"
-REACHED_TESTS_REASON: Final = "tests reaching changed test infrastructure"
+L1_TESTS_REASON: Final = "every l1 test file"
+TOUCHED_L2_REASON: Final = "l2 test files of touched Nodes"
 FULL_CHECK_REASON: Final = "explicit full gate"
+# The pytest plugin every `check` pytest step loads to record each test
+# file's run; `check-full` loads none, so it reads and writes no record.
+RESULT_PLUGIN_MODULE: Final = "outcomeeng.validation.result_plugin"
+RESULT_PLUGIN_ARGV: Final = ("-p", RESULT_PLUGIN_MODULE)
+CHECK_PYTEST_ARGV: Final = (*LOCAL_PYTEST_ARGV, *RESULT_PLUGIN_ARGV)
+PYTEST_IGNORE_OPTION: Final = "--ignore"
+REUSED_LABEL: Final = "reused"
+TOUCHED_L2_LABEL: Final = "l2"
+# The interpreter that runs the pytest step reports the version a record
+# holds; the gate itself may run under another one.
+INTERPRETER_VERSION_ARGV: Final = (
+    *PYTEST_ARGV[: PYTEST_ARGV.index("-m")],
+    "-c",
+    "import sys; sys.stdout.write(sys.version)",
+)
+INTERPRETER_VERSION_TIMEOUT_SECONDS: Final = 60
+# A Node directory carries an Index, a slug, and a kind suffix; the 3.x kinds
+# `.enabler` and `.outcome` count as output Nodes while the tree migrates.
+NODE_KINDS: Final = (
+    "product",
+    "substrate",
+    "capability",
+    "domain",
+    "interface",
+    "surface",
+    "variant",
+    "enabler",
+    "outcome",
+)
+NODE_DIRECTORY_PATTERN: Final = re.compile(
+    rf"^\d+(?:\.\d+)?-[^/]+\.(?:{'|'.join(NODE_KINDS)})$"
+)
+DECISION_RECORD_PATTERN: Final = re.compile(r"^(\d+(?:\.\d+)?)-[^/]+\.(?:adr|pdr)\.md$")
+INDEX_PATTERN: Final = re.compile(r"^(\d+(?:\.\d+)?)-")
 # The L3 tests are every test whose file name carries the `l3` execution
 # level. The pytest argv every plan carries skips them in each directory it
 # collects, and the plan names that skip before any step runs.
@@ -89,10 +147,6 @@ FIRST_PARENT_BASE_REF: Final = "HEAD^"
 CHANGESET_BASE_LABEL: Final = "changeset base"
 FIRST_PARENT_BASE_NOTE: Final = "first parent; no remote default branch is configured"
 PLAN_LINE_INDENT: Final = "  "
-SHARED_TEST_INFRASTRUCTURE_REASON: Final = "shared test infrastructure changed"
-UNTRACEABLE_TEST_INFRASTRUCTURE_REASON: Final = (
-    "test-infrastructure artifact reached by path changed"
-)
 # One pytest step can carry paths selected for different reasons; its label
 # names every reason that contributed a path.
 REASON_SEPARATOR: Final = "; "
@@ -303,16 +357,37 @@ class SelectedGateStep:
 
 
 @dataclass(frozen=True)
+class L2Touch:
+    """One `l2` test file the plan runs, its Node, and the changed path that touched it."""
+
+    test_file: str
+    node: str
+    changed_path: str
+
+
+@dataclass(frozen=True)
 class SelectedGatePlan:
     """A concrete local gate plan."""
 
     changed_paths: tuple[str, ...]
     selected_steps: tuple[SelectedGateStep, ...]
     full_gate: bool
+    reused: tuple[Reuse, ...] = ()
+    l2_touches: tuple[L2Touch, ...] = ()
 
     @property
     def steps(self) -> tuple[Step, ...]:
         return tuple(item.step for item in self.selected_steps)
+
+
+class ReuseLookup(Protocol):
+    """Return the reuse of a test file's recorded result, or None when it runs."""
+
+    def __call__(self, test_file: str, /) -> Reuse | None: ...
+
+
+def _no_reuse(test_file: str, /) -> Reuse | None:
+    return None
 
 
 @dataclass(frozen=True)
@@ -360,12 +435,13 @@ class BaseRefDiscoveryError(RuntimeError):
 
 
 class InfrastructureIndexRequired(ValueError):
-    """A test-infrastructure path changed but no reach index was supplied."""
+    """A first-party module changed but no static import index was supplied."""
 
     def __init__(self, paths: Sequence[str]) -> None:
         self.paths: tuple[str, ...] = tuple(paths)
         super().__init__(
-            "test-infrastructure paths need a reach index: " + ", ".join(self.paths)
+            "first-party module paths need a static import index: "
+            + ", ".join(self.paths)
         )
 
 
@@ -454,39 +530,57 @@ def build_selected_gate_plan(
     *,
     deleted_paths: tuple[str, ...] = (),
     test_infrastructure: InfrastructureIndex | None = None,
+    test_files: Sequence[str] = (),
+    reuse: ReuseLookup = _no_reuse,
 ) -> SelectedGatePlan:
     """Build the selected local gate plan for changed paths.
 
-    ``test_infrastructure`` is required whenever a changed path lies under
-    the test-infrastructure package; its reach decides between the tests that
-    import the changed module and the full surface.
+    ``test_files`` lists the executed test files of the Product Tree; a
+    changed test file that still exists counts among them. The pytest step
+    targets every `l1` file and the `l2` files of each touched Node, less
+    each file whose recorded result ``reuse`` reuses. ``test_infrastructure``
+    is required whenever a changed module of a first-party package lies
+    outside the full-gate surface; its reach decides which Nodes it touches.
     """
 
     normalized = tuple(sorted(set(changed_paths)))
     if not normalized:
         return SelectedGatePlan(changed_paths=(), selected_steps=(), full_gate=False)
 
+    deleted_path_set = set(deleted_paths)
+    inventory = tuple(
+        sorted(
+            {
+                path
+                for path in (
+                    *test_files,
+                    *(p for p in normalized if _is_python_assertion_test(p)),
+                )
+                if path not in deleted_path_set and not is_l3_test(path)
+            }
+        )
+    )
+    # A test file whose name carries no level runs with the `l1` files, so no
+    # executed test escapes the local gate by its name.
+    l1_files = tuple(
+        path for path in inventory if test_file_level(path) != EXECUTION_LEVEL_L2
+    )
+    l2_files = tuple(
+        path for path in inventory if test_file_level(path) == EXECUTION_LEVEL_L2
+    )
+    touches = touched_l2_files(
+        normalized, l2_files=l2_files, test_infrastructure=test_infrastructure
+    )
+
     categories = changed_path_categories(normalized)
     if PathCategory.FULL_GATE in categories:
-        return _full_surface_plan(normalized, reason=FULL_GATE_REASON)
-
-    infrastructure_paths = tuple(
-        path for path in normalized if _is_test_infrastructure_path(path)
-    )
-    reached_tests: set[str] = set()
-    if infrastructure_paths:
-        if test_infrastructure is None:
-            raise InfrastructureIndexRequired(infrastructure_paths)
-        for report in (test_infrastructure.reach(p) for p in infrastructure_paths):
-            if report.kind is InfrastructureReach.SHARED:
-                return _full_surface_plan(
-                    normalized, reason=SHARED_TEST_INFRASTRUCTURE_REASON
-                )
-            if report.kind is InfrastructureReach.UNTRACEABLE:
-                return _full_surface_plan(
-                    normalized, reason=UNTRACEABLE_TEST_INFRASTRUCTURE_REASON
-                )
-            reached_tests.update(report.tests)
+        return _full_surface_plan(
+            normalized,
+            reason=FULL_GATE_REASON,
+            test_files=inventory,
+            touches=touches,
+            reuse=reuse,
+        )
 
     reasons: dict[tuple[str, ...], str] = {}
     for category, lane in VALIDATION_LANES.items():
@@ -500,30 +594,21 @@ def build_selected_gate_plan(
         for step in VALIDATION_STEPS
         if step.argv in selected_argvs
     ]
-    deleted_path_set = set(deleted_paths)
-    changed_test_paths = tuple(
-        path
-        for path in normalized
-        if _is_python_assertion_test(path)
-        and path not in deleted_path_set
-        and not is_l3_test(path)
+    reused, l1_targets = _partition_reused(l1_files, reuse)
+    reused_l2, l2_targets = _partition_reused(
+        tuple(touch.test_file for touch in touches), reuse
     )
-    reached_only = {
-        path
-        for path in reached_tests - set(changed_test_paths) - deleted_path_set
-        if not is_l3_test(path)
-    }
-    test_paths = tuple(sorted(set(changed_test_paths) | reached_only))
+    test_paths = tuple(sorted({*l1_targets, *l2_targets}))
     if test_paths:
         test_reasons = (
-            *((TEST_REASON,) if changed_test_paths else ()),
-            *((REACHED_TESTS_REASON,) if reached_only else ()),
+            *((L1_TESTS_REASON,) if l1_targets else ()),
+            *((TOUCHED_L2_REASON,) if l2_targets else ()),
         )
         selected_steps.append(
             SelectedGateStep(
                 step=Step(
                     label=TEST_RECIPE.steps[0].label,
-                    argv=(*LOCAL_PYTEST_ARGV, *test_paths),
+                    argv=(*CHECK_PYTEST_ARGV, *test_paths),
                 ),
                 reason=REASON_SEPARATOR.join(test_reasons),
             )
@@ -532,6 +617,137 @@ def build_selected_gate_plan(
         changed_paths=normalized,
         selected_steps=tuple(selected_steps),
         full_gate=False,
+        reused=tuple(sorted((*reused, *reused_l2), key=lambda item: item.test_file)),
+        l2_touches=tuple(touch for touch in touches if touch.test_file in l2_targets),
+    )
+
+
+def _partition_reused(
+    test_files: Sequence[str], reuse: ReuseLookup
+) -> tuple[tuple[Reuse, ...], tuple[str, ...]]:
+    reused: list[Reuse] = []
+    targets: list[str] = []
+    for test_file in test_files:
+        found = reuse(test_file)
+        if found is None:
+            targets.append(test_file)
+        else:
+            reused.append(found)
+    return tuple(reused), tuple(targets)
+
+
+def node_directory(path: str) -> str:
+    """Return the deepest Node directory holding ``path``, or `spx` for the root.
+
+    ``path`` lies under `spx/`; a directory whose name carries an Index, a
+    slug, and a Node kind is a Node directory.
+    """
+
+    parts = PurePosixPath(path).parts
+    deepest = 1
+    for position in range(1, len(parts) - 1):
+        if NODE_DIRECTORY_PATTERN.match(parts[position]):
+            deepest = position + 1
+        else:
+            break
+    return "/".join(parts[:deepest])
+
+
+def _within(node: str, directory: str) -> bool:
+    return directory == "" or node == directory or node.startswith(f"{directory}/")
+
+
+def _sibling_index(name: str) -> float | None:
+    match = INDEX_PATTERN.match(name)
+    return float(match.group(1)) if match else None
+
+
+def governed_by_decision_record(path: str, node: str) -> bool:
+    """Return whether the Decision Record at ``path`` governs ``node``.
+
+    A Decision Record governs each sibling Node at a higher Index in its
+    Index space, with every descendant of those siblings.
+    """
+
+    record = PurePosixPath(path)
+    match = DECISION_RECORD_PATTERN.match(record.name)
+    if match is None:
+        return False
+    directory = record.parent.as_posix()
+    if not node.startswith(f"{directory}/"):
+        return False
+    sibling = node[len(directory) + 1 :].split("/", 1)[0]
+    if not NODE_DIRECTORY_PATTERN.match(sibling):
+        return False
+    sibling_index = _sibling_index(sibling)
+    return sibling_index is not None and sibling_index > float(match.group(1))
+
+
+def touched_l2_files(
+    changed_paths: Sequence[str],
+    *,
+    l2_files: Sequence[str],
+    test_infrastructure: InfrastructureIndex | None,
+) -> tuple[L2Touch, ...]:
+    """Return each `l2` file a changed path touches, with that path.
+
+    A changed path under `spx/` touches the deepest Node holding it and each
+    descendant; a changed Decision Record touches each Node it governs. A
+    changed module of a first-party package outside the full-gate surface
+    touches each Node whose executed tests, or whose `conftest.py`, import
+    it by the static import index. Every other changed path touches every
+    Node that holds an `l2` file.
+    """
+
+    module_paths = tuple(path for path in changed_paths if is_indexed_module(path))
+    if module_paths and test_infrastructure is None:
+        raise InfrastructureIndexRequired(module_paths)
+    touched: dict[str, str] = {}
+
+    def touch(test_file: str, changed_path: str) -> None:
+        touched.setdefault(test_file, changed_path)
+
+    for changed_path in changed_paths:
+        if changed_path.startswith(f"{PRODUCT_TREE_ROOT}/"):
+            holder = node_directory(changed_path)
+            for test_file in l2_files:
+                node = node_for_test_path(test_file)
+                if _within(node, holder) or governed_by_decision_record(
+                    changed_path, node
+                ):
+                    touch(test_file, changed_path)
+            continue
+        if changed_path in module_paths and test_infrastructure is not None:
+            report = test_infrastructure.reach(changed_path)
+            if report.kind is not InfrastructureReach.UNTRACEABLE:
+                for test_file in l2_files:
+                    node = node_for_test_path(test_file)
+                    if node in report.nodes or any(
+                        _within(test_file, directory)
+                        for directory in report.conftest_directories
+                    ):
+                        touch(test_file, changed_path)
+                continue
+        for test_file in l2_files:
+            touch(test_file, changed_path)
+    return tuple(
+        L2Touch(
+            test_file=test_file,
+            node=node_for_test_path(test_file),
+            changed_path=touched[test_file],
+        )
+        for test_file in l2_files
+        if test_file in touched
+    )
+
+
+def is_indexed_module(path: str) -> bool:
+    """Return whether ``path`` is a first-party module the import index decides."""
+
+    return (
+        path.endswith(PYTHON_SUFFIX)
+        and first_party_package(path, packages=FIRST_PARTY_PACKAGES) is not None
+        and not _matches_any((path,), PATH_CATEGORY_PATTERNS[PathCategory.FULL_GATE])
     )
 
 
@@ -543,8 +759,14 @@ def build_full_gate_plan(changed_paths: tuple[str, ...]) -> SelectedGatePlan:
     """
 
     normalized = tuple(sorted(set(changed_paths)))
-    return _full_surface_plan(
-        normalized, reason=FULL_CHECK_REASON, recipes=CHECK_RECIPES
+    return SelectedGatePlan(
+        changed_paths=normalized,
+        selected_steps=tuple(
+            SelectedGateStep(step=step, reason=FULL_CHECK_REASON)
+            for recipe in CHECK_RECIPES
+            for step in recipe.steps
+        ),
+        full_gate=True,
     )
 
 
@@ -563,16 +785,55 @@ def _full_surface_plan(
     changed_paths: tuple[str, ...],
     *,
     reason: str,
-    recipes: tuple[Recipe, ...] = LOCAL_CHECK_RECIPES,
+    test_files: Sequence[str],
+    touches: Sequence[L2Touch],
+    reuse: ReuseLookup,
 ) -> SelectedGatePlan:
+    """Plan every validation step and a pytest step over the whole suite.
+
+    The pytest step collects every test directory, which runs every `l1`
+    file and the `l2` files every Node holds, and ignores each file whose
+    recorded result ``reuse`` reuses.
+    """
+
+    reused, _ = _partition_reused(test_files, reuse)
+    ignored = tuple(
+        f"{PYTEST_IGNORE_OPTION}={item.test_file}"
+        for item in sorted(reused, key=lambda item: item.test_file)
+    )
+    reused_files = {item.test_file for item in reused}
+    pytest_step = Step(
+        label=TEST_RECIPE.steps[0].label, argv=(*CHECK_PYTEST_ARGV, *ignored)
+    )
     return SelectedGatePlan(
         changed_paths=changed_paths,
-        selected_steps=tuple(
-            SelectedGateStep(step=step, reason=reason)
-            for recipe in recipes
-            for step in recipe.steps
+        selected_steps=(
+            *(SelectedGateStep(step=step, reason=reason) for step in VALIDATION_STEPS),
+            SelectedGateStep(step=pytest_step, reason=reason),
         ),
         full_gate=True,
+        reused=tuple(sorted(reused, key=lambda item: item.test_file)),
+        l2_touches=tuple(
+            touch for touch in touches if touch.test_file not in reused_files
+        ),
+    )
+
+
+def full_surface_recipes(plan: SelectedGatePlan) -> tuple[Recipe, ...]:
+    """Return the validation and test recipes a full-surface `check` plan runs."""
+
+    test_steps = tuple(
+        step for step in plan.steps if step.argv[: len(PYTEST_ARGV)] == PYTEST_ARGV
+    )
+    return (
+        VALIDATION_RECIPE,
+        Recipe(
+            name=LOCAL_TEST_RECIPE.name,
+            verification_type=LOCAL_TEST_RECIPE.verification_type,
+            purpose=LOCAL_TEST_RECIPE.purpose,
+            preflight_steps=LOCAL_TEST_RECIPE.preflight_steps,
+            steps=test_steps,
+        ),
     )
 
 
@@ -583,8 +844,13 @@ def run_selected_check(
     repo: Path,
     base_ref: str | None = None,
     runner: GitRunner = run_git_command,
+    reuse_lookup: Callable[[Path], ReuseLookup] | None = None,
 ) -> int:
-    """Run the selected local check through the recipe orchestrator."""
+    """Run the selected local check through the recipe orchestrator.
+
+    ``reuse_lookup`` builds the reuse decision of each test file from the
+    repository; it defaults to the result store of the worktree pool.
+    """
 
     try:
         changed_path_entries = collect_changed_path_entries(
@@ -607,14 +873,18 @@ def run_selected_check(
             repo=repo,
         ),
         test_infrastructure=(
-            index_test_infrastructure(repo)
-            if any(_is_test_infrastructure_path(path) for path in changed_paths)
+            index_first_party(repo)
+            if any(is_indexed_module(path) for path in changed_paths)
             else None
+        ),
+        test_files=executed_test_paths(repo) if changed_paths else (),
+        reuse=(
+            (reuse_lookup or store_reuse_lookup)(repo) if changed_paths else _no_reuse
         ),
     )
     _write_plan(sink, plan)
     if plan.full_gate:
-        return run_check(spawner=spawner, sink=sink, recipes=LOCAL_CHECK_RECIPES)
+        return run_check(spawner=spawner, sink=sink, recipes=full_surface_recipes(plan))
     return run_recipe(
         spawner=spawner,
         sink=sink,
@@ -653,6 +923,91 @@ def run_full_check(
     plan = build_full_gate_plan(changed_paths)
     _write_plan(sink, plan, changeset_base=resolved_base_ref)
     return run_check(spawner=spawner, sink=sink, recipes=CHECK_RECIPES)
+
+
+def store_reuse_lookup(
+    repo: Path,
+    *,
+    runner: GitRunner = run_git_command,
+    interpreter_version: Callable[[Path], str | None] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> ReuseLookup:
+    """Return the reuse decision over the worktree pool's result store.
+
+    Outside Git, or when the pytest interpreter reports no version, nothing
+    is reused.
+    """
+
+    facts = repository_facts(repo, runner=runner)
+    if facts is None:
+        return _no_reuse
+    interpreter = (interpreter_version or pytest_interpreter_version)(repo)
+    if interpreter is None:
+        return _no_reuse
+    names = tuple(DirectoryStoreFiles(facts.store_directory).names())
+    store = ResultStore(
+        files=_ListedStoreFiles(DirectoryStoreFiles(facts.store_directory), names),
+        temporary_name=lambda: "",
+    )
+    hashes: dict[str, str] = {}
+
+    def file_hash(path: str) -> str:
+        if path not in hashes:
+            try:
+                content: bytes | None = (repo / path).read_bytes()
+            except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+                content = None
+            hashes[path] = content_hash(content)
+        return hashes[path]
+
+    current = CurrentInputs(
+        interpreter=interpreter,
+        path_set=path_set_hash(facts.path_set_listing),
+        environment=recorded_environment(os.environ if environ is None else environ),
+        file_hash=file_hash,
+    )
+
+    def lookup(test_file: str, /) -> Reuse | None:
+        prefix = record_key_prefix(test_file)
+        if not any(name.startswith(prefix) for name in names):
+            return None
+        return reusable_record(store.records(test_file), current)
+
+    return lookup
+
+
+@dataclass(frozen=True)
+class _ListedStoreFiles:
+    """Store files whose listing was taken once for one plan."""
+
+    files: DirectoryStoreFiles
+    listed: tuple[str, ...]
+
+    def names(self) -> tuple[str, ...]:
+        return self.listed
+
+    def read_text(self, name: str) -> str | None:
+        return self.files.read_text(name)
+
+    def write_text(self, name: str, text: str) -> None:
+        self.files.write_text(name, text)
+
+    def replace(self, source: str, target: str) -> None:
+        self.files.replace(source, target)
+
+
+def pytest_interpreter_version(repo: Path) -> str | None:
+    """Return ``sys.version`` of the interpreter the pytest step runs under."""
+
+    try:
+        completed = run_captured(
+            INTERPRETER_VERSION_ARGV,
+            cwd=repo,
+            timeout_seconds=INTERPRETER_VERSION_TIMEOUT_SECONDS,
+        )
+    except OSError:
+        return None
+    return completed.stdout if completed.returncode == 0 else None
 
 
 def resolve_full_gate_base_ref(repo: Path) -> str:
@@ -714,6 +1069,16 @@ def render_plan(plan: SelectedGatePlan, *, changeset_base: str | None = None) ->
         f"{PLAN_LINE_INDENT}{item.step.label}: {item.reason}"
         for item in plan.selected_steps
     )
+    lines.extend(
+        f"{PLAN_LINE_INDENT}{TOUCHED_L2_LABEL} {touch.test_file}: Node {touch.node}, "
+        f"touched by {touch.changed_path}"
+        for touch in plan.l2_touches
+    )
+    lines.extend(
+        f"{PLAN_LINE_INDENT}{REUSED_LABEL} {item.test_file}: recorded at "
+        f"{item.recorded_at} on head {item.head}"
+        for item in plan.reused
+    )
     lines.append(f"{PLAN_LINE_INDENT}{L3_SKIPPED_REASON}")
     return "\n".join(lines) + "\n"
 
@@ -745,12 +1110,6 @@ def _matches_any(paths: tuple[str, ...], patterns: tuple[str, ...]) -> bool:
 def _is_python_assertion_test(path: str) -> bool:
     return _matches_any(
         (path,), PATH_CATEGORY_PATTERNS[PathCategory.PYTHON_ASSERTION_TEST]
-    )
-
-
-def _is_test_infrastructure_path(path: str) -> bool:
-    return _matches_any(
-        (path,), PATH_CATEGORY_PATTERNS[PathCategory.TEST_INFRASTRUCTURE]
     )
 
 

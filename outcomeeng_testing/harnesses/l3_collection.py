@@ -33,7 +33,7 @@ from outcomeeng.validation._steps import (
     HYPOTHESIS_PROFILE_OPTION,
     PYTEST_NODE_ID_SEPARATOR,
 )
-from outcomeeng.validation.selected_gate import SelectedGatePlan
+from outcomeeng.validation.selected_gate import RESULT_PLUGIN_ARGV, SelectedGatePlan
 from outcomeeng_testing.generators.gate import GeneratedTestFile, l3_fixture_files
 from outcomeeng_testing.harnesses.gate import RecordingSpawner
 from outcomeeng_testing.harnesses.real_agent_selection import REPOSITORY_ROOT
@@ -88,17 +88,27 @@ def pytest_argvs(argvs: Iterable[Sequence[str]]) -> tuple[tuple[str, ...], ...]:
 def plan_pytest_arguments(plan: SelectedGatePlan) -> tuple[tuple[str, ...], ...]:
     """Return the pytest targets of each planned pytest step, in plan order.
 
-    The Hypothesis profile option every planned pytest step carries is no target.
+    The Hypothesis profile option and the result-record plugin every planned
+    `check` pytest step carries are no target.
     """
 
     return tuple(
         tuple(
             argument
-            for argument in argv[len(PYTEST_ARGV) :]
+            for argument in _without_result_plugin(argv[len(PYTEST_ARGV) :])
             if not argument.startswith(HYPOTHESIS_PROFILE_OPTION)
         )
         for argv in pytest_argvs(step.argv for step in plan.steps)
     )
+
+
+def _without_result_plugin(arguments: Sequence[str]) -> tuple[str, ...]:
+    kept = list(arguments)
+    width = len(RESULT_PLUGIN_ARGV)
+    for start in range(len(kept) - width, -1, -1):
+        if tuple(kept[start : start + width]) == RESULT_PLUGIN_ARGV:
+            del kept[start : start + width]
+    return tuple(kept)
 
 
 def plan_pytest_targets(plan: SelectedGatePlan) -> frozenset[str]:
