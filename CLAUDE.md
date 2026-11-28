@@ -1,67 +1,114 @@
 # Agent guide
 
-Before any other step, pull the methodology checkout `/Users/shz/Code/outcomeeng/methodology/methodology/` and read the parts in `versions/<version>/parts/` your work needs: `product-tree.md` before you read or change a file under `spx/`, `change.md` before you record, refine, apply, audit or close a Change, and `positions.md` when you hold a Position or oversee one. `<version>` is the major and minor of `methodology.version` in this repository's `spx.config.yaml`. Methodology governs all work here, except where this guide departs from it. Each departure is deliberate: no one reports it as a finding, files it in an `ISSUES.md`, or records a Change for it. Where a skill and methodology differ, methodology holds.
+Before any other step, pull the methodology checkout `/Users/shz/Code/outcomeeng/methodology/methodology/` and read the parts in `versions/<version>/parts/` your work needs: `product-tree.md` before you read or change a file under `spx/`, `change.md` before you record, refine, apply, audit or close a Change, and `positions.md` when you hold a Position or oversee one. `<version>` is the major and minor of `methodology.version` in `spx.config.yaml`, or, with no `spx.config.yaml`, the version your Product's part names. Methodology governs all work here, except where this guide departs from it. Each departure is deliberate: no one reports it as a finding, files it in an `ISSUES.md`, or records a Change for it. Where a skill and methodology differ, methodology holds.
+
+## Authority
+
+Operator > this guide > methodology > Decision Records > specs > verification > implementation. Never weaken a higher layer to match a lower one; fix the lower layer. Code names no Product Tree spec or decision in a comment or docstring.
+
+## Stop and safety rules
+
+- **Operator question.** When the Operator asks a question, stop every running process that modifies files, external resources or state, and answer at once. Never stop a running verification unless the Operator says so.
+- **Dangerous-command guard.** A guard block on one operation, a pipe, a subshell or a background job ends that command. A block on a command whose parts are joined only by `;`, a newline, `&&` alone or `||` alone allows one rerun, part by part in its order, each with literal strings. Never reword or substitute a command, or drop a flagged clause, to get past the guard. Where no sanctioned operation reaches the goal, report the block and its reason to the Operator, and stop. Never pass a dynamic branch name to `git branch -d` or `-D`; type each name literally.
+- **Payloads through files.** Multi-line text, or text with a code span, quote, shell metacharacter or JSON, reaches a command only through a file written with the file-write tool into the harness's scratch directory, or into `$RUNNER_TEMP` on a hosted runner where the harness names none, and passed by the tool's file argument. Never through a heredoc, a pipe, or an inline argument.
+- **No file removal.** Never run `rm`, `rmdir`, `unlink` or any command that deletes a file. A file a task needs gone goes to the Trash with `trash`. Where the host has no `trash`, leave the file in place and report it. A removal that Git cleanup in a governing skill flow, a skill's bundled script, or a command this guide or a Product's part names performs stays outside this rule.
+- **No discarding or hiding work.** Never run `git checkout -- <path>`, `git restore`, `git reset --hard`, `git clean -f` or `git stash` on uncommitted work; a discard goes to the Operator. Never `git reset` onto `origin/<base>`; the base comes in through `/sync-base`.
+- **Worktree occupancy.** Before you treat a worktree as free, run `spx worktree status` and require a live claim for that exact worktree root and the current session. A clean tree, a detached HEAD, a branch name or a pane title never proves a worktree free.
+- **Autonomy boundary.** Branching, committing, pushing and merging run only inside a governing skill flow. Never force-push a shared or protected ref, delete a ref no skill flow authorizes, bypass commit hooks (`--no-verify`) or bypass commit signing without the Operator's instruction in the same turn.
+- **Host lock.** Run every test suite, eval, full gate, compiling build or install verification as `spx orchestration lock [--run-id <id>] -- <command>` (`/wait-for-load`).
+- **Merge.** Every change to the default branch goes through `/merge`, unless your Product's part names its own merge path. Work is done only when it is merged into the default branch on origin. Passing checks, a review, an audit, a fresh commit or a detached HEAD is progress, not a stopping point.
+- **Commit before another reads.** Commit the exact current version through `/commit-changes` before another session or a person reads it for collaboration or verification.
+- **No agent identity** in a branch name, commit message, pull request, review comment or authorship marker in a product file: describe the work, never who performed it. Exact paths, package and tool names, quoted command output and the Operator's own text keep their spelling. Guidance that documents an agent's behavior may name the agent.
+- **Stop** only to hand off, to answer the Operator's question, or for an answer you cannot settle yourself. Before you ask or report blocked, finish every action that needs no answer.
 
 ## Skills
 
-Use only these skills:
+Use only `hold-position`, `product-tree:author-change`, `product-tree:manage-change`, `product-tree:merge`, the steps they invoke (`change-standards`, `interview`, `commit-changes`, `sync-base`, `merging-standards`, `manage-github-pr`, `open-pr`, `manage-pr`), `product-tree:wait-for-load`, and `orca-cli` for the panes of overseen Positions. Every other skill does not work for methodology 4.0. A Change that brings a skill to 4.0 ends part of the hand work that replaces it, so judge its cost of delay by the hand work it ends. Load product context through methodology's Queries (`product-tree/context.md`); never invoke `product-tree:understand` or `product-tree:contextualize`.
 
-- `hold-position`: run `/hold-position resume` when a session starts and `/hold-position hand-off` before its session ends; it also handles your mail.
-- `product-tree:author-change` and `product-tree:manage-change`: recording a Change and making its Transitions.
-- `product-tree:merge`: merging a Changeset.
-- `product-tree:change-standards`, `interview`, `commit-changes`, `sync-base`, `merging-standards`, `manage-github-pr`, `open-pr` and `manage-pr`: the steps the skills above invoke.
-- `coding-agents:operate-prowl`, `coding-agents:operate-herdr` and `orca-cli`: starting, reading, prompting, quitting and restarting the panes of the Positions you oversee.
+## Verification
 
-Every other skill is out because it does not work for methodology 4.0, and that is why every Audit and Review runs by hand through the Advisor. A Change that brings a skill to 4.0 ends part of that hand work, so judge its cost of delay by the hand work it ends, never by how rarely the broken skill runs today.
-
-Load product context through methodology's Queries (`product-tree/context.md` in outcomeeng/methodology). Never invoke `product-tree:understand` or `product-tree:contextualize`.
-
-## Oversight
-
-- An overseer checks each Position it oversees at least once an hour and at every wake of its mail wait: the session's state through `orca agent list --json`, what it last said through `orca agent read <session id>`, its context, its held Changes in the Change Store, and the mail it leaves unanswered. It restarts a session held at a prompt of its harness, prompts a session that stopped mid-work, unblocks a held Change idle for an hour or unanswered mail where that lies in its scope, escalates the rest, and never only reports.
-- A Claude Code session's context is the sum of `input_tokens`, `cache_read_input_tokens` and `cache_creation_input_tokens` in the last assistant turn of the transcript `<session id>.jsonl` under `~/.claude/projects/`, where `spx worktree status --format json` in its worktree names the session id in its `session` field.
-
-## Departures from methodology
-
-- You write every artifact and every repair yourself. You launch no subagent.
-- Your Product's Advisor is the Auditor and Reviewer of every Audit and Review, in its own session. Send each to it by mail. It judges against methodology, uses no audit or review skill, seals each verdict with `spx verification run` in the form `manage-change` and `merge` read, and returns the run token.
-- Pass the Advisor's token where a skill would launch a Verifier. Where a skill launches one and takes no token, launch none, and go on only once the Advisor's run is sealed `approved` with no finding.
-- The Advisor reviews every Changeset. Where the repository runs a CI review, merge waits for both.
-- The Advisor seals a Review of a Changeset with four commands, each payload in a scratch file. First `spx verification run start --verification-type review --scope-type changeset --scope <base>..<head> --input <diff file> --expectations <file> --verifier agent:plugins-advisor`, the expectations file holding `{"schemaVersion":1,"additionalPaths":[]}`; it prints the run token. Then `spx verification run scope add` with the same type and scope, `--run <token>`, `--payload <file>` and `--idempotency-key scope-1`, one unit for the whole Changeset: `{"path":"<a changed path>","side":"RIGHT","commit":"<head>","coverageState":"clean","judgedPaths":[<every changed path the head holds>]}`. A Changeset that deletes files adds a second unit with `--idempotency-key scope-2`: `{"path":"<a changed path>","side":"RIGHT","commit":"<head>","coverageState":"clean","judgedDeletions":[<every deleted path>]}`. For each finding, `spx verification run finding add` with `--idempotency-key finding-<n>` and `{"originalCommit":"<head>","body":"<the finding>","finding":{"disposition":"BLOCKING","summary":"<one line>"}}`. Last, `spx verification run finish` with `--terminal-status approved` when no finding stands, `rejected` otherwise.
-- An Audit of a Change record runs the same four commands without `--expectations`, with `--verification-type audit --scope-type file --scope <owner/repo#N> --change <owner/repo#N>` and the record body as input. It adds one scope unit for the record, one for each Declarations subsection and one for the Verification line. Each scope unit takes `--idempotency-key scope-<n>` and carries `unitId` (`change:<part>:<owner/repo#N>`, the record's own unit with the part `root`), `auditClass` `coordination`, `auditKind` `change`, `subject`, `coverageRequirement`, `coverageStatus`, `priorContext`, `expectedProducer`, `recordedByRunDriver` and `producerProvenance`; every unit after the root names the root's `unitId` in `parentUnitId`. Each finding carries `unitId`, `producerIdentity`, `producerProvenance`, `rule`, `severity`, `location`, `message` and `evidence` (`observed`, `expected`). The sealed audit runs under `.spx/branch/*/audit/runs/` of the worktree pool show each field.
-- Fix each valid blocking finding. After two rejections of one Audit or Review on a Change, mail your overseer both, and continue as the answer states.
-- In a tree migrating from 3.2, a 3.x kind such as `.enabler` counts as an output Node, and a 3.x spec file name such as `spx.product.md` or `<slug>.md` stands until the tree refactor renames it.
+- You write every artifact and every repair yourself, and launch no subagent.
+- Your Product's Advisor is the Auditor and Reviewer of every Audit and Review, in its own session, by mail. It judges against methodology, uses no audit or review skill, and seals each verdict with the four `spx verification run` commands that `spx/local/verification-runs.md` of the methodology checkout states, then returns the run token.
+- Pass the Advisor's token where a skill would launch a Verifier. Where a skill launches one and takes no token, launch none, and go on only once the Advisor's run is sealed `approved` with no finding. The Advisor reviews every Changeset; where the repository runs a CI review, merge waits for both.
+- Fix each valid blocking finding. After two rejections of one Audit or Review, mail your overseer both and continue as the answer states.
+- Run no eval. Wherever a Node records eval evidence, or a row's verification type is Evaluate, the Advisor audits that row in place of the run. A claim a Decision Record gives eval evidence stands on that audit, and no one reports a missing eval run as a finding.
+- Where your Product's part states that no Node is Passing, and methodology requires a Node to stand Passing, the Node stands in for Passing when, on the default branch, each of its Test results passes in CI and the Advisor has sealed each of its Audit results `approved`.
+- In a tree migrating from 3.2, a 3.x kind such as `.enabler` counts as an output Node, and a 3.x spec file name stands until the tree refactor renames it.
 - spx writes no Audit File, so CI keeps each Audit entry without one on its pin.
-- Run no eval. Wherever a Node records eval evidence, or a row's verification type is Evaluate, the Advisor audits that row in place of the run: it judges each case of the eval against the producer's output, seals the verdict with `spx verification run` as for every Audit, and returns the run token. Write each eval as methodology states. A claim a Decision Record gives eval evidence stands on that audit, and no one reports a missing eval run as a finding.
-- In a repository whose guide states that no Node is Passing, where methodology requires a Node to stand Passing, the Node stands in for Passing when, on the default branch, each of its Test results passes in CI and the Advisor has sealed each of its Audit results `approved`. The stand-in lapses once the repository commits its `spx.status.json` claims.
-
-<until-control-position>
-
-- An overseer, in place of the Controller, has a Position past 600k tokens of context hand off at its next commit or its next reply, whichever comes first. It mails a Position that does neither within an hour to hand off now.
-- Once the pane shows that the hand-off finished, the overseer quits the session, and once its process has exited, starts a fresh session of the same harness in the same worktree that runs `/hold-position resume`, each through `orca terminal send`. It never clears the session. It quits it, whoever prompted last, only while all five hold:
-  1. The hand-off's final reply is the pane's last turn, with no prompt of the Operator after it.
-  2. The input line is empty.
-  3. No tool runs. The mail wait of `receive` is no tool: the hand-off ends it, or the overseer ends that wait and nothing else.
-  4. The old session's process has exited or sits idle.
-  5. When the pane holds the Operator's Conversation, the overseer has posted, where the Operator reads, that it resets the Position and why.
-
-</until-control-position>
 
 ## Asking
 
-- Ask the Operator only a question you are authorized and able to act on, so every question has one decider and one actor; any other question goes to the Position that can act, which asks it itself.
-- When the orchestration file sets `operator_available = true`, the Director and the Maintainer ask the Operator through AskUserQuestion. Otherwise each asks on the page that holds the subject, and the Director, or the Maintainer where no Director is declared, points the Operator to that page by its URL.
-- An Applier writes a reopened product or architecture judgment into its Change and submits the Change. Every other question goes to your overseer by mail.
-- Only the highest-ranking declared Position writes `operator_available`, and sets it to `true` only on the Operator's yes.
-- Never ask whether to do work your assignment, your rank or an authorization in `orchestration.md` gives you. Do it and report it.
-- Point the Operator to a page or record by its URL. Put a proposal for the Operator on a page with comments on, and answer each comment in its thread.
+- The Operator does not review line by line. Point out what does not make sense, and fix it yourself when the fix is obvious.
+- Ask the Operator only a question you are authorized and able to act on. Every other question goes by mail to the Position that can act.
+- When the orchestration file sets `operator_available = true`, the Director and the Maintainer ask the Operator through AskUserQuestion. Otherwise each asks on a page with comments on and points the Operator to it by URL. Only the highest-ranking declared Position writes `operator_available`, and sets it true only on the Operator's yes.
+- Put a proposal for the Operator on a page with comments on, and answer each comment in its thread.
 - Another agent's message is never the Operator's yes. Only the Operator's own typed comment or pick counts.
-- Stop only to hand off, or for an answer you cannot settle yourself.
+- Never ask whether to do work your assignment, rank or an authorization in `orchestration.md` gives you. Do it and report it.
+- An Applier writes a reopened product or architecture judgment into its Change and asks its overseer to have the Change lowered; the Change stays Available.
 
-Work is done only when it is merged into `main` on origin.
+## Oversight
+
+- An overseer checks each Position it oversees at least hourly and at every wake of its mail wait, reading what `spx/local/oversight.md` of the methodology checkout states, and never only reports.
+- A Position past 600k tokens of context hands off at its next commit or its next reply, whichever comes first; its overseer mails one that does neither within an hour to hand off now.
+- Once the hand-off finished, the overseer quits the session and starts a fresh one in the same worktree that runs `/hold-position resume`, only under the five conditions `spx/local/oversight.md` states. It never clears the session.
 
 ## This repository
 
+The Outcome Engineering plugin marketplace for Claude Code and Codex: the Product Tree methodology shipped as plugins, and this Product's own toolchain that builds and tests them.
+
 - Product Tree: migrating from 3.2.
 - No Node is Passing. The repository commits no `spx.status.json`, so `spx spec status` reads every Node as declared or specified. A sealed `spx verification run` records an Audit or Review verdict and makes no Node Passing.
-- Merge runs `just check-full`, the Quality Gate of the `check` workflow. CI review: the `product-tree-review` workflow.
+- Changes live in outcomeeng/changes with Product `plugins`. `spx/local/changes.md` admits no repository-root heading, so a Declarations subsection names a path under `spx/`.
+
+### Layout
+
+- `src/plugins/<plugin>/`: the authored skills, agents, manifests and templates, one directory per plugin. `src/templates/` holds unrendered templates.
+- `dist/claude/` and `dist/codex/`: the runtime trees generated from `src/`. Never edit them by hand.
+- `outcomeeng/`, `outcomeeng_testing/`, `outcomeeng_evals/`: the build, validation and test toolchain. No plugin imports from them.
+- `.claude-plugin/marketplace.json` and `.agents/plugins/marketplace.json`: the Claude Code and Codex catalogs. A new plugin enters both, or `just check-full` fails.
+- `spx/local/`: the overlays the skills read, with `generated-sources.toml`, the one declaration of every generated extent with its sources, generator and regeneration command.
+
+### Two audiences
+
+Work under `spx/`, `outcomeeng*/` and this guide serves this repository. Content under `src/plugins/` ships into consumer repositories whose trees, languages and overlays are unknown. A shipped skill names no Node path, Decision Record or overlay of this repository, and no single-language token such as `test_*.py` unless framed per language.
+
+- A shipped script runs under `python3` alone, stdlib only, with no `uv`, no `pip install` and no runtime fetch. The floor is the older of the two newest Python feature releases, now 3.13 (`spx/12-shipped-scripting.adr.md`). A skill calls it as `python3 "${CLAUDE_SKILL_DIR}/scripts/<script>.py"`; hooks and MCP configs use `${CLAUDE_PLUGIN_ROOT}`.
+- Authored skill content names "Claude" as the subject of a behavioral claim. The no-agent-identity rule binds operational artifacts only.
+
+### Commands
+
+Every module of `outcomeeng*` runs through a `just` recipe, never as a bare `python -m`. Never run bare `pytest`.
+
+- `just test <pytest-target>...`, `just test-v ...`: the tests of a Node or file, by spec test path or Node `tests/` directory.
+- `just check`: the selected gate. It plans steps from the changed, staged, unstaged and untracked paths against `origin/main`, prints each step with its reason, and loads the Hypothesis profile `local`. A clean head selects nothing.
+- `just check-full`: validation, then the whole test suite under the profile `full`. It is the Quality Gate CI runs.
+- `just test-l3`: every `l3` test, with the real agent CLIs and the maintainer's credentials. No gate runs it.
+- `just build-skills`: regenerates `dist/` from `src/`. `just docs`: regenerates the README plugin catalog.
+- `just fmt <files>`, `just fmt-python <files>`; `just check-skills`, `just docs-check`, `just instructions-check`: the lightweight checks, which need no host lock.
+- `just verify-marketplace-installation`: the pre-merge installation evidence in disposable homes.
+- `just clean`: removes gitignored artifacts and the checkout copies of agents and skills under `.claude/`, `.agents/` and `.codex/` that shadow installed plugins. Run it when such an artifact blocks a gate.
+- `just reset-uv`: when `just check-full` reports a broken uv environment.
+
+### Commits, versions and merge
+
+- The pre-commit hook runs `just build-skills` and stages `dist/`, so a `src/plugins/` change and its `dist/` land in one commit. Uncommitted `src/` edits without `dist/` are the expected mid-edit state, never a finding.
+- `spx/local/merging.md` holds the merge overlay. No plugins Changeset runs `just check-full` locally: the pull request's `check` run on the pushed head is the Changeset's one full run, and `just check` is the local gate.
+- Versions: the pull request opens without a version commit. After the last base sync and the Advisor's approval, `just bump` and `just build-skills` make the last commit, and `just bump-check` passes on that head. A later rebase repeats the bump. Never edit a manifest `version` by hand. Two Changesets that bump one plugin to the same version: the one merging second bumps again after its sync.
+- A Changeset that touches nothing under `src/plugins/` or `dist/` takes no version commit.
+
+### CI
+
+- `check` runs `just check-full` on each pull request and each push to `main`. It builds spx from the commit `SPX_COMMIT` pins in `.github/workflows/check.yml`; a shipped skill depends on an spx capability only once that pin holds it. `REQUIRED_SPX_VERSION` in `outcomeeng/validation/spx_version.py` is the version floor the `spx-version` step checks.
+- `product-tree-review` is the CI review on each pull request.
+- `distribute-skills` runs on each push to `main`.
+- SonarCloud reports on pull requests and is no required check.
+
+### Deploy and release
+
+After each merge, the deploy fast-forwards the main checkout `/Users/shz/Code/outcomeeng/plugins/plugins` to the merge, and the release runs `just --working-directory <main checkout> --justfile <main checkout>/justfile install-marketplace` with no question to the Operator. It brings every project- and local-scope Claude Code install record of a cataloged plugin to the merged tip and refreshes the selected `$CODEX_HOME`. A nonzero exit withholds the release until a run exits zero. A running session keeps the plugins it loaded; start a new session to use the release.
+
+### Hazards
+
+- dprint is pinned to one version in `FORMATTER_VERSION` of `outcomeeng/distribution/build.py` and `DPRINT_VERSION` of `.github/workflows/check.yml` and `refresh-instruction-blocks.yml`. A host dprint at another version fails the pre-commit build of every commit; move all three pins in one commit.
+- A Hypothesis test under the profile `local` draws fewer examples from a fixed seed, so it can reach a generator path the `full` run never reached. Fix the generator; never pin the profile to pass.
+- Read another outcomeeng repository through its local main checkout, `/Users/shz/Code/outcomeeng/<repo>/<repo>`, after a fetch.
