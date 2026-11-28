@@ -16,3 +16,4 @@ Two categories of artifact produce `[test]` evidence: infrastructure scripts (va
 - NEVER: use a non-pytest runner for `[test]` evidence in the Product Tree — the lane is single-runner by decision ([audit])
 - NEVER: route `[eval]` evidence through pytest as its primary execution surface — `[eval]` belongs to the lane governed by [`spx/31-outcomeeng.enabler/31-verification.enabler/14-verification.pdr.md`](spx/31-outcomeeng.enabler/31-verification.enabler/14-verification.pdr.md) ([audit])
 - NEVER: reference a `[test]` link from a spec assertion to a path outside `spx/**/tests/` — co-location is mandatory for `[test]`-lane evidence ([audit])
+- rewrite-not-rename: NEVER: a test file that breaks its declared execution level is repaired by renaming its level; the repair rewrites it so that it covers the same linked Assertions at less cost, with no lower line or branch coverage of its Node's code, measured with `pytest-cov` before and after the rewrite
