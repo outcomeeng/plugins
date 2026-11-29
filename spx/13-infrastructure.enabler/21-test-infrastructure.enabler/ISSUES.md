@@ -35,3 +35,11 @@ Standing finding on `spx/13-infrastructure.enabler/21-test-infrastructure.enable
 **Impact:** Each run of these files starts processes or writes into temporary trees on the host every Position shares, so local and CI gates spend that load on every run.
 
 **Settlement condition:** Each listed file covers the same linked Assertions in process, with no lower line or branch coverage of this Node's code, or the evidence that needs the boundary stands in an `l2` file written for it.
+
+## No test compares a declared Hypothesis example count with the Base
+
+**Evidence:** The Assertion `full-profile-count` in `test-infrastructure.md` states that under the `full` profile each Hypothesis test runs the example count its harness or test file declares at the Base, or 100 where neither declares one. Its linked file `tests/test_hypothesis_profiles.compliance.l1.py` holds two tests for it. `test_the_full_profile_runs_every_declared_count` checks that `profile_examples(n)` returns `n` under `full` for sample counts. `test_every_declared_count_reads_the_loaded_profile` checks that every `max_examples` keyword routes through `profile_examples`. Neither reads a count a harness or test file declares, and neither compares one with the Base. Changing a declared count, such as `LEVEL_PLAN_PROPERTY_EXAMPLES` in `outcomeeng_testing/harnesses/level_selection.py` from 60 to 5, leaves both tests passing. The test-evidence Audits of runs `2026-11-28_15-31-41-495-e7609f4ee229` and `2026-11-29_09-48-34-499-4b0222481fcf` record this gap.
+
+**Impact:** A changed declared count lowers or raises the examples the `full` profile runs, and no gate notices, so CI's Quality Gate can run fewer examples than the Assertion states.
+
+**Settlement condition:** A test fails when a declared count under `full` differs from an independent record of the Base counts, or the Assertion states only what the evidence shows: each test runs the count its harness or test file declares, or 100 where neither declares one.
