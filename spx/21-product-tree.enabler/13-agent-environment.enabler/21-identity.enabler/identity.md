@@ -9,17 +9,13 @@ PROVIDES a stable per-agent session identity written into the agent's environmen
 SO THAT the Change Lifecycle skills' Claim record, the worktree-occupancy claim, and the per-runtime session directory
 CAN scope work to the current agent without file-system heuristics or race conditions
 
-The scenario, property, and mapping assertions below verify the `$CLAUDE_SESSION_ID` env-file export the `spx` hook runner writes at the pinned floor; consumers never resolve identity from that export — the compliance assertions name the agent-published variables they read. `spx/21-product-tree.enabler/13-agent-environment.enabler/ISSUES.md` records the export's retirement, gated on the published `spx` floor advancing past the removal.
+The scenario and mapping assertions below verify the `$CLAUDE_SESSION_ID` env-file export the `spx` hook runner writes at the pinned floor; the `spx` product owns that export for every session id, so this Node holds no property over it. Consumers never resolve identity from that export — the compliance assertions name the agent-published variables they read. `spx/21-product-tree.enabler/13-agent-environment.enabler/ISSUES.md` records the export's retirement, gated on the published `spx` floor advancing past the removal.
 
 ## Assertions
 
 ### Scenarios
 
 - Given a Claude Code session starts, when the `SessionStart` hook fires, then `$CLAUDE_SESSION_ID` is written to the harness env file as the session UUID so every subsequent Bash tool call in that session reads it ([test](tests/test_identity.scenario.l1.py))
-
-### Properties
-
-- Every UUID-form `session_id` in a `SessionStart` payload is exported exactly as `$CLAUDE_SESSION_ID` ([test](tests/test_identity.property.l1.py))
 
 ### Mappings
 

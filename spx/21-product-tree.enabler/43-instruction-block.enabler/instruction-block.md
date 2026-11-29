@@ -174,6 +174,20 @@ CAN retain the Product Tree routing instructions and reach the product's own pha
   - When the generator runs
   - Then it prints one `error:` line on stderr naming the file, what is wrong, and the fix, exits 2, and raises no traceback, in the form of its other input failures
 
+### Test.Scenario: language override
+
+- [language-override-cli](tests/test_language_override.scenario.l2.py):
+  - Given a repository root and the canonical instruction-block template, whose declared language set holds no `cobol`
+  - When the CLI runs with `--write --languages=cobol`
+  - Then it exits 2, its stderr reads `error: unsupported --languages token(s): cobol; allowed languages:` followed by every language the template declares, joined by `,`, and it writes neither `CLAUDE.md` nor `AGENTS.md`
+
+### Test.Scenario: plugin authorization
+
+- [catalog-plugin-list](tests/test_plugin_authorization.scenario.l2.py):
+  - Given a checkout whose `.claude-plugin/marketplace.json` lists the plugins `alpha` and then `beta`
+  - When the root guide's router block renders for Claude
+  - Then it holds exactly one `Authorized plugins:` line, and that line reads `Authorized plugins: alpha, beta.`
+
 ### Test.Mapping: [budget-report](tests/test_budget_measurement.mapping.l1.py)
 
 Generation and the `--check` verb measure each rendered root instruction file's byte size against the 32768-byte combined Codex project-doc ceiling declared in [`spx/21-product-tree.enabler/43-instruction-block.enabler/21-render-model.adr.md`](spx/21-product-tree.enabler/43-instruction-block.enabler/21-render-model.adr.md), and map it to a per-file report carrying the exact size and breach state.
