@@ -34,7 +34,7 @@ Most plugin changelogs open with "# Changelog — {plugin} plugin", and a minori
 
 ## DEBT [evidence]: linked tests assert a bare boolean the harness decides (f-001 to f-009)
 
-Nine findings (all REJECT, assertion-seam, predicate ownership) on the tests under `spx/32-distribution.enabler/tests`, each against `outcomeeng_testing/harnesses/distribution.py`. Each linked test only runs `assert <bool>`; the harness builds the expected value, compares, and returns a bare boolean, so a failure reports `False` with no observation. The entry "the distribution harness decides verdicts its linked tests should own" above records the same defect class; this entry adds the per-test findings of the later audit and repeats no resolution text from it.
+Eight findings (all REJECT, assertion-seam, predicate ownership) on the tests under `spx/32-distribution.enabler/tests`, each against `outcomeeng_testing/harnesses/distribution.py`. Each linked test only runs `assert <bool>`; the harness builds the expected value, compares, and returns a bare boolean, so a failure reports `False` with no observation. The entry "the distribution harness decides verdicts its linked tests should own" above records the same defect class; this entry adds the per-test findings of the later audit and repeats no resolution text from it.
 
 - f-001 `test_distribute_skills.scenario.l1.py:12` `skill_collection_returns_complete_metadata`.
 - f-002 `test_distribute_skills.scenario.l1.py:16` `plugin_without_skills_is_skipped`.
@@ -42,7 +42,6 @@ Nine findings (all REJECT, assertion-seam, predicate ownership) on the tests und
 - f-004 `test_distribute_skills.scenario.l1.py:24` `directive_description_is_cleaned`.
 - f-005 `test_distribute_skills.scenario.l1.py:28` `target_cleanup_preserves_only_git_metadata`.
 - f-006 `test_distribute_skills.scenario.l1.py:32` `skill_copy_skips_broken_symlinks`.
-- f-007 `test_distribute_skills.property.l1.py:5`: the invariant `actual == expected` is asserted inside `_generated_skill_collection_union_holds`, and `skill_collection_union_holds` returns a constant True.
 - f-008 `test_distribution_workflow.compliance.l1.py:8` `distribution_workflow_uses_runtime_and_source_paths` builds the violating variants and evaluates the predicates in the harness.
 - f-009 `test_distribution_workflow.compliance.l1.py:12` `distribution_workflow_uses_project_python` likewise.
 
@@ -60,7 +59,6 @@ The audit is a `product-tree:test-evidence-auditor` verdict on this node at head
 
 **Evidence:** A run of every `l1` test file of the Product Tree at commit `744cf8cf23`, traced through the Python audit events of each test's setup, call and teardown, records that these `l1` files cross a boundary [`l1-boundaries`](spx/31-outcomeeng.enabler/31-verification.enabler/31-test-verification.enabler/21-evidence-types.pdr.md) places at `l2`:
 
-- `tests/test_distribute_skills.property.l1.py`: write a file, make a temporary directory
 - `tests/test_distribute_skills.scenario.l1.py`: write a file, make a temporary directory
 
 **Impact:** Each run of these files starts processes or writes into temporary trees on the host every Position shares, so local and CI gates spend that load on every run.
