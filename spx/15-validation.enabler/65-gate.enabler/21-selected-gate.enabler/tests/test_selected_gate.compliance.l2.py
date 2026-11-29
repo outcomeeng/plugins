@@ -1,7 +1,9 @@
 """Compliance evidence for selected gate execution that runs in a temporary checkout or a child pytest."""
 
 from __future__ import annotations
+import hashlib
 import re
+import subprocess
 from collections.abc import Callable
 from pathlib import PurePosixPath
 import pytest
@@ -22,6 +24,13 @@ from outcomeeng.validation import (
 from outcomeeng.validation.infrastructure_index import (
     InfrastructureReach,
     index_first_party,
+)
+from outcomeeng.validation.result_reuse import (
+    BLOCKER_PROCESS,
+    OUTCOME_FAILED,
+    OUTCOME_PASSED,
+    Reuse,
+    record_name,
 )
 from outcomeeng.validation.selected_gate import (
     CHANGESET_BASE_LABEL,
@@ -79,6 +88,16 @@ from outcomeeng_testing.harnesses.real_agent_selection import (
     direct_test_observation,
     first_parent_full_check_observation,
     run_full_check_observation,
+)
+from outcomeeng_testing.harnesses.result_recording import (
+    FAILING_TEST_FILE,
+    PASSING_TEST_FILE,
+    PROCESS_TEST_FILE,
+    RECORDING_ENVIRONMENT_NAME,
+    RECORDING_ENVIRONMENT_VALUE,
+    TEST_FILE_TEXTS,
+    UNRECORDED_ENVIRONMENT_NAME,
+    recorded_run,
 )
 
 
@@ -449,3 +468,84 @@ def test_check_full_reads_and_writes_no_result_record() -> None:
         RESULT_PLUGIN_MODULE not in argv
         for argv in (*(step.argv for step in plan.steps), *run.spawn_calls)
     )
+
+
+# Assertion design record: the result plugin records each run, and the store reuses only a clean pass
+# - Assertions: recorded-inputs, no-reuse-failed and no-reuse-process, at the
+#   run side: the plugin `check` passes to its pytest step records, and the
+#   store `check` reads decides reuse.
+# - Production subject: `outcomeeng.validation.result_plugin` loaded through
+#   `RESULT_PLUGIN_ARGV` into a child pytest over a temporary Git repository,
+#   the records `DirectoryStoreFiles` reads back from the Git common
+#   directory, and the decision `store_reuse_lookup` gives each test file.
+# - Case provenance: the harness writes one passing, one failing and one
+#   process-starting test file, each the smallest case of its outcome.
+# - Oracle owner: this test; file hashes are SHA-256 of the bytes the harness
+#   wrote, the path set is the four committed paths, and the head comes from
+#   Git, never from the recorder.
+# - Rejected mutations: the recorder writes a failed file as passed, drops a
+#   process blocker, records another file's hash, or writes outside the Git
+#   common directory; the store reuses a failed or process-starting result.
+# - Failure observation: an outcome, blocker, input, store name or reuse
+#   decision that differs from the expected one.
+def test_the_result_plugin_records_each_run_and_the_store_reuses_only_a_clean_pass() -> (
+    None
+):
+    with recorded_run() as run:
+        head = subprocess.run(
+            ("git", "rev-parse", "HEAD"),
+            cwd=run.repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        committed = sorted(("pyproject.toml", *TEST_FILE_TEXTS))
+        records = {test_file: run.records[test_file] for test_file in TEST_FILE_TEXTS}
+
+        assert run.exit_code == 1, run.output
+        assert run.store_directory.parent == run.git_common_dir
+        assert all(len(found) == 1 for found in records.values()), records
+        assert run.store_names == tuple(
+            sorted(record_name(found[0]) for found in records.values())
+        )
+        outcomes = {test_file: found[0].outcome for test_file, found in records.items()}
+        assert outcomes == {
+            PASSING_TEST_FILE: OUTCOME_PASSED,
+            FAILING_TEST_FILE: OUTCOME_FAILED,
+            PROCESS_TEST_FILE: OUTCOME_PASSED,
+        }
+        assert records[PASSING_TEST_FILE][0].blockers == ()
+        assert records[FAILING_TEST_FILE][0].blockers == ()
+        assert records[PROCESS_TEST_FILE][0].blockers
+        assert all(
+            blocker.startswith(BLOCKER_PROCESS)
+            for blocker in records[PROCESS_TEST_FILE][0].blockers
+        )
+        for test_file, (record,) in records.items():
+            expected_hash = hashlib.sha256(
+                TEST_FILE_TEXTS[test_file].encode("utf-8")
+            ).hexdigest()
+            assert record.head == head
+            assert record.inputs.files[test_file] == expected_hash
+            assert record.inputs.interpreter == run.interpreter
+            assert (
+                record.inputs.path_set
+                == hashlib.sha256("\0".join(committed).encode("utf-8")).hexdigest()
+            )
+            assert (
+                record.inputs.environment[RECORDING_ENVIRONMENT_NAME]
+                == RECORDING_ENVIRONMENT_VALUE
+            )
+            assert UNRECORDED_ENVIRONMENT_NAME not in record.inputs.environment
+            assert record.inputs.environment["PATH"] == run.environment["PATH"]
+
+        passing = records[PASSING_TEST_FILE][0]
+        assert run.reuse == {
+            PASSING_TEST_FILE: Reuse(
+                test_file=PASSING_TEST_FILE,
+                head=passing.head,
+                recorded_at=passing.recorded_at,
+            ),
+            FAILING_TEST_FILE: None,
+            PROCESS_TEST_FILE: None,
+        }
