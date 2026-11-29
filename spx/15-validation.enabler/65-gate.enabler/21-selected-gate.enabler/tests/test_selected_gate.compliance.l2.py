@@ -25,6 +25,7 @@ from outcomeeng.validation.infrastructure_index import (
     InfrastructureReach,
     index_first_party,
 )
+from outcomeeng.validation import result_plugin
 from outcomeeng.validation.result_reuse import (
     BLOCKER_PROCESS,
     OUTCOME_FAILED,
@@ -487,7 +488,8 @@ def test_check_full_reads_and_writes_no_result_record() -> None:
 #   process blocker, records another file's hash, or writes outside the Git
 #   common directory; the store reuses a failed or process-starting result.
 # - Failure observation: an outcome, blocker, input, store name or reuse
-#   decision that differs from the expected one.
+#   decision that differs from the expected one, or a `check` pytest step
+#   that loads another module than the recorder this test runs.
 def test_the_result_plugin_records_each_run_and_the_store_reuses_only_a_clean_pass() -> (
     None
 ):
@@ -501,6 +503,8 @@ def test_the_result_plugin_records_each_run_and_the_store_reuses_only_a_clean_pa
         ).stdout.strip()
         committed = sorted(("pyproject.toml", *TEST_FILE_TEXTS))
         records = {test_file: run.records[test_file] for test_file in TEST_FILE_TEXTS}
+
+        assert CHECK_PYTEST_ARGV[-2:] == ("-p", result_plugin.__name__)
 
         assert run.exit_code == 1, run.output
         assert run.store_directory.parent == run.git_common_dir
