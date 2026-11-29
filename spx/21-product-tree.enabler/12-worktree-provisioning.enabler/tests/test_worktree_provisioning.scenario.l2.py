@@ -31,11 +31,7 @@ def test_spx_resolved_from_each_worktree() -> None:
             POOL_WORKTREE_NAMES
         )
         bare_dir = (container / f"{REPO_NAME}.git").resolve()
-        spx_dirs = {
-            path.resolve()
-            for path in container.rglob(".spx")
-            if path.is_dir()
-        }
+        spx_dirs = {path.resolve() for path in container.rglob(".spx") if path.is_dir()}
         for worktree in (result.main_worktree, *result.pool_worktrees):
             common_dir = git_common_dir(worktree).resolve()
             assert common_dir == bare_dir
