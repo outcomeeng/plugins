@@ -18,7 +18,7 @@ CAN assume the shared-`.spx/` bare-pool topology without re-deriving or repairin
 - Given a prior checkout occupying the target container path, when `init-worktrees` provisions in place, then the prior checkout is renamed aside to a husk path reported for operator removal, and the pool is built at the original path ([test](tests/test_worktree_provisioning.scenario.l1.py))
 - Given a prior checkout carrying a local-only branch and tag, when `init-worktrees` provisions the pool, then those refs are present on the remote afterwards ([test](tests/test_worktree_provisioning.scenario.l1.py))
 - Given a checkout on disk, when its layout is probed and classified, then a lone working tree classifies as `single` and a non-bare checkout carrying a linked worktree classifies as `non-compliant` ([test](tests/test_worktree_provisioning.scenario.l1.py))
-- spx-resolved-from-each-worktree: Given a prior checkout and a request for the pool worktrees `alpha` and `beta`, when `init-worktrees` provisions the pool, then from the main checkout, from `alpha` and from `beta` alike, `git rev-parse --path-format=absolute --git-common-dir` names `{repo}.git`, and the `.spx/` beside it is the one `.spx/` directory of the pool ([test](tests/test_worktree_provisioning.scenario.l2.py))
+- [spx-resolved-from-each-worktree](tests/test_worktree_provisioning.scenario.l2.py): Given a prior checkout and a request for the pool worktrees `alpha` and `beta`, when `init-worktrees` provisions the pool, then from the main checkout, from `alpha` and from `beta` alike, `git rev-parse --path-format=absolute --git-common-dir` names `{repo}.git`, and the `.spx/` beside it is the one `.spx/` directory of the pool
 
 ### Mappings
 

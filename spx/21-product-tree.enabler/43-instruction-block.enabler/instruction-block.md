@@ -179,7 +179,7 @@ CAN retain the Product Tree routing instructions and reach the product's own pha
 - [language-override-cli](tests/test_language_override.scenario.l2.py):
   - Given a repository root and the canonical instruction-block template, whose declared language set holds no `cobol`
   - When the CLI runs with `--write --languages=cobol`
-  - Then it exits 2, its stderr reads `error: unsupported --languages token(s): cobol; allowed languages:` followed by every language the template declares, joined by `,`, and it writes neither `CLAUDE.md` nor `AGENTS.md`
+  - Then it exits 2, its stderr reads `error: unsupported --languages token(s): cobol; allowed languages:`, one space, and every language the template declares, each two joined by a comma and one space, and it writes neither `CLAUDE.md` nor `AGENTS.md`
 
 ### Test.Scenario: plugin authorization
 
