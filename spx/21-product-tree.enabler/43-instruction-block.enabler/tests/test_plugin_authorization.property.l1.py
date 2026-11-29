@@ -1,7 +1,8 @@
-"""Root authorization follows catalog changes independently of plugin roles.
+"""Root authorization follows every generated catalog change.
 
-In process: each generated checkout lives in memory. The scenario
-``catalog-plugin-list`` renders from a real catalog file.
+In process: each generated checkout lives in memory and holds only its catalogs.
+The role case of ``plugin-list-complete`` runs against a real checkout in
+``test_plugin_authorization.scenario.l2.py``, beside ``catalog-plugin-list``.
 """
 
 from outcomeeng_testing.harnesses.plugin_authorization import (
@@ -13,7 +14,6 @@ from outcomeeng_testing.harnesses.plugin_authorization import (
 def test_plugin_catalog_changes_drive_root_authorization() -> None:
     def follows_catalog(observation: PluginAuthorizationObservation) -> None:
         assert observation.initial_plugins == observation.catalog
-        assert observation.role_added_document == observation.initial_document
         assert observation.updated_plugins == (
             *observation.catalog,
             observation.additional_plugin,

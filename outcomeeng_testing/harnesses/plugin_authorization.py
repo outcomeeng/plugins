@@ -2,18 +2,20 @@
 
 Exposes:
 
-- ``for_all_plugin_authorization_changes``. Replayable generated catalog and role
-  changes, each rendered in process from an in-memory checkout: the render reads
-  each catalog through the catalog validation the build uses, from the text the
+- ``for_all_plugin_authorization_changes``. Replayable generated catalog changes,
+  each rendered in process from an in-memory checkout: the render reads each
+  catalog through the catalog validation the build uses, from the text the
   in-memory checkout holds at the catalog's path. No file is written and no
   process starts.
 - ``render_authorization_from_checkout``. One render for a target from a real
-  checkout in a temporary directory whose Claude Code catalog lists the given
-  plugins, read from disk.
+  checkout in a temporary directory whose catalogs list the given plugins and
+  whose first plugin holds the given roles, read from disk.
 
 Exception case: the in-memory checkout is a controlled implementation of the
-catalog read under the Stage 5 combinatorial-cost exception; the finite
-scenario ``catalog-plugin-list`` reads a real catalog file.
+catalog read under the Stage 5 combinatorial-cost exception. It holds only the
+catalogs, so a role added to it is visible to no read the render makes; the
+role case of the authorization property therefore runs against a real checkout,
+beside the catalog case ``catalog-plugin-list``, in the l2 scenario file.
 """
 
 from collections.abc import Callable
@@ -69,7 +71,6 @@ class PluginAuthorizationObservation:
     catalog: tuple[str, ...]
     additional_plugin: str
     initial_document: str
-    role_added_document: str
     plugin_added_document: str
     initial_plugins: tuple[str, ...]
     updated_plugins: tuple[str, ...]
@@ -110,11 +111,14 @@ def _render_root_guide(
     return module.render(rendered, (), version, target.value)
 
 
-def render_authorization_from_checkout(target: Target, plugins: tuple[str, ...]) -> str:
+def render_authorization_from_checkout(
+    target: Target, plugins: tuple[str, ...], roles: tuple[str, ...] = ()
+) -> str:
     """Render ``target``'s root guide from a real checkout listing ``plugins``.
 
     The temporary checkout holds the Claude Code and Codex catalogs, each listing
-    ``plugins``, and the render reads them from disk.
+    ``plugins``, and one agent file for each of ``roles`` in the first plugin's
+    agents directory; the render reads the checkout from disk.
     """
     with TemporaryDirectory() as directory:
         checkout = Path(directory)
@@ -123,7 +127,26 @@ def render_authorization_from_checkout(target: Target, plugins: tuple[str, ...])
             path = checkout / catalog_path
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(_catalog_text(plugins), encoding="utf-8")
+        for role in roles:
+            path = _role_path(checkout, plugins[0], role)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(_role_text(role), encoding="utf-8")
         return _render_root_guide(checkout, target, catalog_plugin_names)
+
+
+def _role_path(checkout: Path, plugin: str, role: str) -> Path:
+    return (
+        checkout
+        / SOURCE_ROOT_NAME
+        / PLUGINS_DIR_NAME
+        / plugin
+        / AGENTS_SUBDIR_NAME
+        / f"{role}.md"
+    )
+
+
+def _role_text(role: str) -> str:
+    return f"---\nname: {role}\ndescription: Inspect the requested artifact.\n---\n"
 
 
 def for_all_plugin_authorization_changes(
@@ -143,20 +166,6 @@ def for_all_plugin_authorization_changes(
             return _render_root_guide(IN_MEMORY_CHECKOUT, target, read_catalog)
 
         initial = {target: render(target) for target in Target}
-        for names in case.catalogs.values():
-            role = (
-                IN_MEMORY_CHECKOUT
-                / SOURCE_ROOT_NAME
-                / PLUGINS_DIR_NAME
-                / names[0]
-                / AGENTS_SUBDIR_NAME
-                / f"{case.additional_role}.md"
-            )
-            files[role] = (
-                f"---\nname: {case.additional_role}\n"
-                "description: Inspect the requested artifact.\n---\n"
-            )
-        role_added = {target: render(target) for target in Target}
         for target, names in case.catalogs.items():
             files[IN_MEMORY_CHECKOUT / CATALOG_PATHS[target]] = _catalog_text(
                 (*names, case.additional_plugin)
@@ -168,7 +177,6 @@ def for_all_plugin_authorization_changes(
                     catalog=names,
                     additional_plugin=case.additional_plugin,
                     initial_document=initial[target],
-                    role_added_document=role_added[target],
                     plugin_added_document=plugin_added,
                     initial_plugins=_listed_plugins(initial[target]),
                     updated_plugins=_listed_plugins(plugin_added),

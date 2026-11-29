@@ -18,7 +18,7 @@ Exposes resource and execution infrastructure for generated cases:
 - ``for_all_unsupported_language_overrides``. Searches unsupported language tokens with
   replayable property-run settings, judges each in process through the rejection the CLI
   prints, and passes each observation to the typed property's invariant.
-- ``run_cli_language_override``. Runs the shipped CLI once as a process with ``--write`` and
+- ``run_cli_language_override``. Runs the shipped CLI's ``main`` once with ``--write`` and
   one ``--languages`` value over an empty temporary repository root.
 
 Pure render and parse checks use document strings. CLI-edge checks materialize
@@ -178,7 +178,7 @@ class LanguageOverrideObservation:
 
 @dataclass(frozen=True)
 class LanguageOverrideRun:
-    """One CLI process run with ``--write`` and a ``--languages`` value."""
+    """One CLI run with ``--write`` and a ``--languages`` value."""
 
     returncode: int
     stderr: str
@@ -457,32 +457,22 @@ def load_instruction_block_module() -> ModuleType:
 def run_cli_language_override(languages: str) -> LanguageOverrideRun:
     """Run the shipped CLI with ``--write`` and ``--languages`` over an empty repository root.
 
-    The run reads the canonical template and reports the exit code, the stderr, and the
-    names of the files the repository root holds once the process exits.
+    The run calls the CLI's ``main`` with the canonical template and reports the exit code,
+    the stderr, and the names of the files the repository root holds once ``main`` returns.
     """
-    with TemporaryDirectory() as directory:
+    stderr = io.StringIO()
+    with TemporaryDirectory() as directory, redirect_stderr(stderr):
         repo_root = pathlib.Path(directory).resolve()
-        completed = subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                str(INSTRUCTION_BLOCK_MODULE_PATH),
-                "--template",
-                str(canonical_template_path()),
-                "--repo-root",
-                str(repo_root),
-                "--write",
-                f"--languages={languages}",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
+        returncode = run_generator_write(
+            load_instruction_block_module(),
+            repo_root,
+            canonical_template_path(),
+            languages=languages,
         )
-        return LanguageOverrideRun(
-            returncode=completed.returncode,
-            stderr=completed.stderr,
-            root_files=tuple(sorted(path.name for path in repo_root.iterdir())),
-        )
+        root_files = tuple(sorted(path.name for path in repo_root.iterdir()))
+    return LanguageOverrideRun(
+        returncode=returncode, stderr=stderr.getvalue(), root_files=root_files
+    )
 
 
 def run_script_with_agent_tokens_file(

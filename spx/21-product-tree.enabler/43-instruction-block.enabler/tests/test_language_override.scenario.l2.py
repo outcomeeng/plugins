@@ -1,6 +1,6 @@
 """Scenario evidence for the CLI's rejection of an unsupported language override.
 
-A real CLI process over an empty temporary repository root.
+The CLI's `main` over an empty temporary repository root.
 """
 
 from __future__ import annotations
