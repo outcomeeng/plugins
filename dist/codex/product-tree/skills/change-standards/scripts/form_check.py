@@ -1115,11 +1115,16 @@ def check_front_matter(
                     f"the yaml block holds {line!r}; it holds front-matter fields and their values only",
                 )
             if line.startswith("id:") and not is_new(sub.heading):
-                context.add(
-                    Rule.FRONT_MATTER_BLOCK,
-                    sub.heading,
-                    "line edits never change a Node's id",
+                stored = at_base(context, base, target_file(context, base, sub.heading))
+                held = re.search(
+                    r"^id:\s*(\S+)", (stored or "").split("\n---", 1)[0], re.MULTILINE
                 )
+                if held:
+                    context.add(
+                        Rule.FRONT_MATTER_BLOCK,
+                        sub.heading,
+                        f"the spec at the Base holds the id {held.group(1)}; line edits set an id only for a new Node or for an existing Node whose spec at the Base holds none",
+                    )
     if operation.replacement is not None and not is_new(sub.heading):
         path = operation.rename_to or sub.heading
         stored = (
@@ -1344,8 +1349,9 @@ def check_declarations(
     """Judge every Declarations subsection; return each heading with its operation.
 
     ``sliced_base`` is the Base of a Leaf whose Changeset has merged into the
-    default branch, as the latest advance to Sliced recorded it; each deletion,
-    move, or replacement is read there instead of at ``base``.
+    default branch, as the latest advance to Sliced recorded it; every
+    subsection, each ``-`` line and context line of an edit included, is read
+    there instead of at ``base``.
     """
     subsections = split_subsections(context, lines)
     if subsections is None:
@@ -1361,13 +1367,7 @@ def check_declarations(
     node_count = 0
     for sub in subsections:
         operation = check_payload(context, sub)
-        op_base = (
-            sliced_base
-            if sliced_base is not None
-            and operation is not None
-            and operation.kind in ("delete", "move", "replace")
-            else base
-        )
+        op_base = sliced_base if sliced_base is not None else base
         sub_tree = tree and not (root_headings and not sub.heading.startswith("spx/"))
         read_path = check_heading(context, sub, operation, op_base, sub_tree, moved)
         check_new_artifact(context, sub, declared_new, siblings)
@@ -1410,13 +1410,48 @@ def check_declarations(
                                 later.heading,
                                 f"the move renames the spec and the Outcome record to {new_slug}",
                             )
-        check_infrastructure(context, sub, operation, base, blockers)
+        check_infrastructure(context, sub, operation, op_base, blockers)
     if node_count > NODE_BOUND:
         context.informational.append(
             {"nodeSubsections": str(node_count), "bound": str(NODE_BOUND)}
         )
     check_path_naming(context, base, removed, set(seen))
     return operations
+
+
+def bound_part(
+    context: Context, commit: str | None, heading: str, operation: Operation
+) -> tuple[frozenset[str], frozenset[tuple[str, str]]]:
+    """Return what a bound operation reads at one commit, for comparison.
+
+    A replacement reads the one file it writes and a deletion or a move of a
+    file reads that file. A deletion or a move of a Node reads the Nodes its
+    branch holds and each spec, Decision Record, contract file, and Outcome
+    record in them; every other file in the branch stays out.
+    """
+    if commit is None:
+        return frozenset(), frozenset()
+    if operation.kind == "replace" or not is_node(heading):
+        path = target_file(context, commit, heading)
+        result = context.git("rev-parse", "--verify", "--quiet", f"{commit}:{path}")
+        blob = result.stdout.strip() if result.exit_code == 0 else ""
+        return frozenset(), frozenset({(path, blob)})
+    listing = context.git("ls-tree", "-r", commit, "--", heading)
+    nodes: set[str] = set()
+    files: set[tuple[str, str]] = set()
+    depth = len(path_segments(heading))
+    for line in listing.stdout.splitlines():
+        meta, _, path = line.partition("\t")
+        fields = meta.split()
+        if len(fields) < 3 or not path.startswith(heading + "/"):
+            continue
+        segments = path_segments(path)
+        for end in range(depth, len(segments)):
+            if node_kind(segments[end - 1]) is not None:
+                nodes.add("/".join(segments[:end]))
+        if is_spec(path) or is_decision(path) or is_contract(path) or is_outcome(path):
+            files.add((path, fields[2]))
+    return frozenset(nodes), frozenset(files)
 
 
 def check_store(
@@ -1497,13 +1532,9 @@ def check_store(
                 )
                 if not bound:
                     continue
-                if (
-                    unresolved
-                    or context.git(
-                        "diff", "--quiet", old_base, base or "", "--", heading
-                    ).exit_code
-                    != 0
-                ):
+                if unresolved or bound_part(
+                    context, old_base, heading, operation
+                ) != bound_part(context, base, heading, operation):
                     context.add(
                         Rule.OPERATOR_BOUND_BASE,
                         heading,
