@@ -1,10 +1,16 @@
 """Compliance test for the form check's row forms and its merged-Leaf Base.
 
-Covers ``form-check-merged-base``, ``form-check-linked-heading`` and
+Covers ``form-check-merged-base``, ``form-check-bound-file``,
+``form-check-first-id``, ``form-check-linked-heading`` and
 ``form-check-scenario-steps`` in ``../changes.md``. Once the default branch
 holds a commit whose ``Refs:`` trailer names the Leaf's issue, the check reads
-each deletion, move and replacement at the Base of the stored Sliced record and
-refuses no publish on a new base. A commit whose trailer names no issue or
+every Declarations subsection, each ``-`` and context line of an edit
+included, at the Base of the stored Sliced record and refuses no publish on a
+new base. Before such a merge, a bound replacement fails ``operator-bound-base``
+only when the new base changes the file it writes, and a bound deletion of a
+Node only when the new base changes its branch's Nodes or a spec in them. A
+``yaml`` ``id`` passes for a Node whose Base spec holds none and fails for one
+whose Base spec holds an ``id``. A commit whose trailer names no issue or
 another issue, a commit that names the issue only in prose, and a stored Base
 that resolves to no commit leave the ``operator-bound-base`` failure standing.
 A Mapping heading whose subject is a slug link names that slug, so the
@@ -335,3 +341,217 @@ def test_foreign_draft_with_declarations_keeps_draft_base(
     draft = write_draft(tmp_path, FOREIGN_BASE, INTENT, NODE, MULTI_LINE_SCENARIO)
     rules = [f["rule"] for f in findings(tmp_path / "repo", draft, capsys)]
     assert "draft-base" in rules
+
+
+SPEC = f"{NODE}/thing.spec.md"
+ROW_AT_SLICED = "- reads-one: ALWAYS: the thing reads one thing."
+ROW_AFTER_MERGE = "- reads-one: ALWAYS: the thing reads one thing, and only one."
+ROW_AFTER_CHANGE = "- reads-one: ALWAYS: the thing reads one thing at a time."
+SPEC_WITH_ROW = (
+    BASE_FILES[SPEC] + "\n### Test.Compliance: reading\n\n" + ROW_AT_SLICED + "\n"
+)
+ROW_EDIT = [
+    "```diff",
+    "  ## Assertions",
+    "  ### Test.Compliance: reading",
+    f"- {ROW_AT_SLICED}",
+    f"+ {ROW_AFTER_CHANGE}",
+    "```",
+    "",
+    "Infrastructure: reads-one none",
+]
+
+
+def merged_row_edit(
+    tmp_path: pathlib.Path, message: str
+) -> tuple[pathlib.Path, list[str]]:
+    """Rewrite the row on the default branch with ``message``; return the fix Draft and its publish arguments.
+
+    The Sliced Base holds ``ROW_AT_SLICED``. A commit on the default branch
+    rewrites it to ``ROW_AFTER_MERGE``, and the fix Draft on the new head still
+    holds the edit whose ``-`` line reads the row as the Sliced Base holds it.
+    """
+    repo = tmp_path / "repo"
+    sliced = commit_base(repo, {**BASE_FILES, SPEC: SPEC_WITH_ROW})
+    (repo / SPEC).write_text(
+        SPEC_WITH_ROW.replace(ROW_AT_SLICED, ROW_AFTER_MERGE), encoding="utf-8"
+    )
+    git(repo, "add", SPEC)
+    git(repo, "commit", "-q", "-m", message)
+    head = git(repo, "rev-parse", "HEAD")
+    git(repo, "update-ref", "refs/remotes/origin/main", head)
+    published = write_draft(
+        tmp_path, sliced, INTENT, NODE, ROW_EDIT, maturity="Sliced", name="stored.md"
+    )
+    draft = write_draft(tmp_path, head, INTENT, NODE, ROW_EDIT, maturity="Sliced")
+    extra = ["--issue", ISSUE, "--read-edited-at", STAMP, "--published", str(published)]
+    return draft, extra
+
+
+def node_rules(
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+    draft: pathlib.Path,
+    extra: list[str],
+) -> list[str]:
+    """Run the publish check and return the rule of each finding located at the Node."""
+    reported = findings(
+        tmp_path / "repo", draft, capsys, extra, StoreStampRunner(STAMP)
+    )
+    return [f["rule"] for f in reported if f["location"] == NODE]
+
+
+def test_merged_leaf_reads_its_edit_lines_at_the_sliced_base(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    draft, extra = merged_row_edit(tmp_path, f"spec: change reading\n\nRefs: {ISSUE}")
+    assert node_rules(tmp_path, capsys, draft, extra) == []
+
+
+def test_unmerged_leaf_reads_its_edit_lines_at_the_new_base(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    draft, extra = merged_row_edit(tmp_path, "spec: change reading")
+    assert "diff-lines" in node_rules(tmp_path, capsys, draft, extra)
+
+
+ISSUES_FILE = f"{NODE}/ISSUES.md"
+STATUS_FILE = f"{NODE}/spx.status.json"
+TEST_FILE = f"{NODE}/tests/test_thing.mapping.l1.py"
+CHILD_SPEC = f"{NODE}/31-part.capability/part.spec.md"
+CHILD_TEXT = (
+    "---\nid: 01a1e000-0000-7000-8000-000000000005\n---\n\n# Part\n\n"
+    "PROVIDES parts\nSO THAT readers\nCAN read them\n"
+)
+REPLACED_SPEC = BASE_FILES[SPEC].replace("CAN read them", "CAN read every one")
+NODE_OPERATIONS = {
+    "replace": ["````markdown", *REPLACED_SPEC.splitlines(), "````"],
+    "delete": ["```diff", "deleted file", "```"],
+}
+BASE_CHANGES = {
+    "test": (TEST_FILE, "def test_thing() -> None:\n    assert 1 == 1\n"),
+    "status claim": (STATUS_FILE, '{"state": "specified"}\n'),
+    "issues": (ISSUES_FILE, "# Issues\n\nA known gap.\n"),
+    "spec": (SPEC, BASE_FILES[SPEC].replace("CAN read them", "CAN read some")),
+    "child spec": (CHILD_SPEC, CHILD_TEXT.replace("CAN read them", "CAN read all")),
+    "new child": (f"{NODE}/32-other.capability/other.spec.md", CHILD_TEXT),
+}
+
+
+def bound_node_publish(
+    tmp_path: pathlib.Path, operation: str, change: str
+) -> tuple[pathlib.Path, list[str]]:
+    """Move the default branch by ``change``; return the Draft that rebases a bound Node operation onto it.
+
+    The Base holds the implementation-malleable Node with a child Node. The
+    stored Sliced record replaces the Node's spec or deletes the Node on that
+    Base, and the new head changes one file the ``BASE_CHANGES`` entry names
+    in a commit that references no Change, so no Changeset of the Leaf merged.
+    """
+    repo = tmp_path / "repo"
+    sliced = commit_base(repo, {**BASE_FILES, CHILD_SPEC: CHILD_TEXT})
+    path, text = BASE_CHANGES[change]
+    (repo / path).parent.mkdir(parents=True, exist_ok=True)
+    (repo / path).write_text(text, encoding="utf-8")
+    git(repo, "add", path)
+    git(repo, "commit", "-q", "-m", "spec: move the thing")
+    head = git(repo, "rev-parse", "HEAD")
+    git(repo, "update-ref", "refs/remotes/origin/main", head)
+    payload = NODE_OPERATIONS[operation]
+    published = write_draft(
+        tmp_path, sliced, INTENT, NODE, payload, maturity="Sliced", name="stored.md"
+    )
+    draft = write_draft(tmp_path, head, INTENT, NODE, payload, maturity="Sliced")
+    extra = ["--issue", ISSUE, "--read-edited-at", STAMP, "--published", str(published)]
+    return draft, extra
+
+
+@pytest.mark.parametrize(
+    ("operation", "change"),
+    [
+        ("replace", "test"),
+        ("replace", "status claim"),
+        ("replace", "issues"),
+        ("replace", "child spec"),
+        ("delete", "test"),
+        ("delete", "status claim"),
+        ("delete", "issues"),
+    ],
+)
+def test_bound_operation_passes_a_base_that_changes_another_file(
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+    operation: str,
+    change: str,
+) -> None:
+    draft, extra = bound_node_publish(tmp_path, operation, change)
+    assert "operator-bound-base" not in node_rules(tmp_path, capsys, draft, extra)
+
+
+@pytest.mark.parametrize(
+    ("operation", "change"),
+    [
+        ("replace", "spec"),
+        ("delete", "spec"),
+        ("delete", "child spec"),
+        ("delete", "new child"),
+    ],
+)
+def test_bound_operation_fails_a_base_that_changes_what_it_reads(
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+    operation: str,
+    change: str,
+) -> None:
+    draft, extra = bound_node_publish(tmp_path, operation, change)
+    assert "operator-bound-base" in node_rules(tmp_path, capsys, draft, extra)
+
+
+BARE_NODE = "spx/22-bare.capability"
+BARE_SPEC = (
+    "---\nmalleability: spec\n---\n\n# Bare\n\n"
+    "PROVIDES bare things\nSO THAT readers\nCAN read them\n\n## Assertions\n"
+)
+FIRST_ID = "01a1e000-0000-7000-8000-000000000009"
+
+
+def id_payload(value: str) -> list[str]:
+    """Return line edits whose yaml block sets ``id`` to ``value``."""
+    return [
+        "```yaml",
+        f"id: {value}",
+        "```",
+        "",
+        "```diff",
+        "  ## Assertions",
+        "+ ### Probe: reading",
+        "+ - reads-bare: a reader reads one bare thing and sees its title.",
+        "```",
+    ]
+
+
+def id_rules(
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+    heading: str,
+    value: str,
+) -> list[str]:
+    """Check a Draft that sets ``id`` under ``heading``; return the rules at that heading."""
+    repo = tmp_path / "repo"
+    base = commit_base(repo, {**BASE_FILES, f"{BARE_NODE}/bare.spec.md": BARE_SPEC})
+    draft = write_draft(tmp_path, base, INTENT, heading, id_payload(value))
+    return [
+        f["rule"] for f in findings(repo, draft, capsys) if f["location"] == heading
+    ]
+
+
+def test_first_id_passes_for_a_node_whose_base_spec_holds_none(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert "front-matter-block" not in id_rules(tmp_path, capsys, BARE_NODE, FIRST_ID)
+
+
+def test_changed_id_fails_for_a_node_whose_base_spec_holds_one(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert "front-matter-block" in id_rules(tmp_path, capsys, NODE, FIRST_ID)

@@ -125,7 +125,7 @@ The Declarations section holds one subsection per artifact, each a level-three h
 
 - `one-payload`: a subsection never holds both payloads, except a move that rewrites its file.
 - `fence`: a replacement's outer fence is longer than any fence inside the file, and a block with no language fails the form check.
-- `front-matter-block`: line edits that set a Node's front-matter field hold the field and its value after the Change in a `yaml` block before the diff; a replacement holds the whole front matter instead; a replaced spec keeps its Node's `id`, and a moved Node keeps its `id`.
+- `front-matter-block`: line edits that set a Node's front-matter field hold the field and its value after the Change in a `yaml` block before the diff; a replacement holds the whole front matter instead; a replaced spec keeps its Node's `id`, a moved Node keeps its `id`, and line edits set an `id` only for a new Node or for an existing Node whose spec at the Base holds none.
 
 `headers`: a `diff` block can open with one git extended header, before any `-` or `+` line, and the header declares its operation:
 
@@ -270,7 +270,7 @@ It fails a Draft for each breach of the rules `record-keys`, `record-body`, `sta
 - `stale-revision`: the form check fails a publish when the revision the Change Store holds changed since the publisher read it.
 - `detect-restore`: where the Change Store accepts no expected revision, the publisher reads the record's edit history after the write, restores a revision it did not write that landed between its own read and its own write, and counts the publish as failed; a revision that landed after its own write stands, and that publish counts as failed too.
 - `size-limit`: the form check fails a publish whose record exceeds the Change Store's size limit, and names the limit.
-- `operator-bound-base`: the form check fails the publish of a Sliced record whose new `base` changes a file the record deletes, moves, or replaces, where the review of the Operator, or of the delegate of the advance to Sliced, binds that operation, and a former Base that no longer resolves counts as such a change; every other such publish succeeds, and the audit reads the operation at the new Base; once a Changeset that references the Leaf has merged into the default branch, the form check reads each deletion, move, or replacement at the Base that the latest advance to Sliced recorded, so its failure on a new `base` refuses no publish, and the audit reads the operation at that Base.
+- `operator-bound-base`: the form check fails the publish of a Sliced record whose new `base` changes what an operation the record holds deletes, moves, or replaces, where the review of the Operator, or of the delegate of the advance to Sliced, binds that operation, and a former Base that no longer resolves counts as such a change; a replacement changes the one file it writes, a deletion or a move of a file changes that file, and a deletion or a move of a Node changes the Nodes its branch holds and each spec, Decision Record, contract file, and Outcome record in them; every other such publish succeeds, and the audit reads the operation at the new Base; once a Changeset that references the Leaf has merged into the default branch, the form check reads every Declarations subsection at the Base that the latest advance to Sliced recorded, so its failure on a new `base` refuses no publish, and the audit reads every Declarations line at that Base.
 
 </form_check>
 
