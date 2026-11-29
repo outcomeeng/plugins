@@ -18,7 +18,7 @@ Chosen handling: this branch records the structure debt and continues the genera
 
 Defect class: `predicate-ownership`.
 
-Finding: `outcomeeng_testing/harnesses/distribution.py` returns pass or fail as a bare `bool` from `skill_collection_returns_complete_metadata`, `plugin_without_skills_is_skipped`, `skill_without_manifest_is_skipped`, `directive_description_is_cleaned`, `target_cleanup_preserves_only_git_metadata`, `skill_copy_skips_broken_symlinks`, `distribution_workflow_uses_runtime_and_source_paths`, and `distribution_workflow_uses_project_python`, and `_generated_skill_collection_union_holds` calls `assert` itself. The predicate-seam rule of `/test-evidence-standards` reserves every pass-or-fail decision for the linked test; infrastructure returns observations.
+Finding: `outcomeeng_testing/harnesses/distribution.py` returns pass or fail as a bare `bool` from `skill_collection_returns_complete_metadata`, `plugin_without_skills_is_skipped`, `skill_without_manifest_is_skipped`, `directive_description_is_cleaned`, `target_cleanup_preserves_only_git_metadata`, `skill_copy_skips_broken_symlinks`, `distribution_workflow_uses_runtime_and_source_paths`, and `distribution_workflow_uses_project_python`. The predicate-seam rule of `/test-evidence-standards` reserves every pass-or-fail decision for the linked test; infrastructure returns observations.
 
 Evidence: `product-tree:test-evidence-auditor` finding f-004, severity `REJECT`, raised against `spx/18-plugin-build.enabler/43-target-emission.enabler` at head `c2d6ad239f6e60a90a2c172eafb80d0cba83477b` during Change #200, because that node's harness imports this module. Change #200 does not change the module.
 
