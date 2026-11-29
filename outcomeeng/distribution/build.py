@@ -111,6 +111,9 @@ from outcomeeng.distribution.installation import (
 )
 from outcomeeng.validation.spx_version import REQUIRED_SPX_VERSION
 
+# Reads the ordered plugin names of the marketplace catalog at a path.
+CatalogReader = Callable[[Path], tuple[str, ...]]
+
 # Implementation status flag. Tests gate on this via:
 #
 #     from outcomeeng.distribution.build import IMPLEMENTED
@@ -669,10 +672,13 @@ def render_text(
     shared_root: Path | None = None,
     variables: dict[str, object] | None = None,
     runtime_token_registry: dict[str, RuntimeTokenKind] = RUNTIME_TOKEN_REGISTRY,
+    catalog_reader: CatalogReader = catalog_plugin_names,
 ) -> str:
     """Render a template by parsing and recursively expanding directives.
 
-    Pass shared_root when the template contains include directives.
+    Pass shared_root when the template contains include directives. A template
+    that requests its authorized plugins reads them through ``catalog_reader``
+    from the catalog paths beside ``shared_root``.
     Standard Jinja2 syntax in the template (``{% %}``, ``{{ }}``) is
     preserved verbatim — only the custom-delimiter directives are expanded.
 
@@ -686,6 +692,7 @@ def render_text(
         variables=variables,
         runtime_token_registry=runtime_token_registry,
         raw_literals=raw_literals,
+        catalog_reader=catalog_reader,
     )
     restored = _restore_literals(
         _render_jinja(
@@ -693,6 +700,7 @@ def render_text(
             shared_root=shared_root,
             variables=variables,
             runtime_token_registry=runtime_token_registry,
+            catalog_reader=catalog_reader,
         ),
         tuple(raw_literals),
     )
@@ -823,6 +831,7 @@ def _render_jinja(
     shared_root: Path | None,
     variables: dict[str, object] | None,
     runtime_token_registry: dict[str, RuntimeTokenKind] = RUNTIME_TOKEN_REGISTRY,
+    catalog_reader: CatalogReader = catalog_plugin_names,
 ) -> str:
     """Evaluate custom-delimiter Jinja variables and control blocks."""
     # Run the Jinja pass when a variable token ({{! !}}), a Jinja control block
@@ -847,6 +856,7 @@ def _render_jinja(
         environment = make_jinja_environment(
             shared_root,
             runtime_token_registry=runtime_token_registry,
+            catalog_reader=catalog_reader,
         )
         result = environment.from_string(protected).render(variables or {})
     except TemplateError as exc:
@@ -880,6 +890,7 @@ def _render_jinja_preserving_directives(
     variables: dict[str, object] | None,
     runtime_token_registry: dict[str, RuntimeTokenKind] = RUNTIME_TOKEN_REGISTRY,
     raw_literals: list[tuple[str, str]],
+    catalog_reader: CatalogReader = catalog_plugin_names,
 ) -> str:
     """Evaluate Jinja control flow while collecting protected raw literals."""
     protected_template = _protect_jinja_raw_bodies(template, raw_literals=raw_literals)
@@ -898,6 +909,7 @@ def _render_jinja_preserving_directives(
         shared_root=shared_root,
         variables=variables,
         runtime_token_registry=runtime_token_registry,
+        catalog_reader=catalog_reader,
     )
     for placeholder, directive in preserved:
         scoped = scoped.replace(placeholder, directive)
@@ -1240,6 +1252,7 @@ def make_jinja_environment(
     *,
     runtime_token_registry: dict[str, RuntimeTokenKind] = RUNTIME_TOKEN_REGISTRY,
     profiles: ProfileRegistry = AGENT_PROFILES,
+    catalog_reader: CatalogReader = catalog_plugin_names,
 ) -> Environment:
     """Return the build's configured Jinja2 environment."""
     loader = FileSystemLoader(str(shared_root)) if shared_root is not None else None
@@ -1289,7 +1302,7 @@ def make_jinja_environment(
             _Target.CLAUDE: CLAUDE_CATALOG_PATH,
             _Target.CODEX: CODEX_CATALOG_PATH,
         }[_Target(runtime)]
-        return catalog_plugin_names(shared_root.parent.parent / catalog_path)
+        return catalog_reader(shared_root.parent.parent / catalog_path)
 
     environment.globals["authorized_plugins"] = authorized_plugins
 
@@ -1326,6 +1339,7 @@ def _render_directives(
     variables: dict[str, object] | None,
     runtime_token_registry: dict[str, RuntimeTokenKind],
     raw_literals: list[tuple[str, str]],
+    catalog_reader: CatalogReader = catalog_plugin_names,
 ) -> str:
     scoped_template = _render_jinja_preserving_directives(
         template,
@@ -1333,6 +1347,7 @@ def _render_directives(
         variables=variables,
         runtime_token_registry=runtime_token_registry,
         raw_literals=raw_literals,
+        catalog_reader=catalog_reader,
     )
 
     def replace(match: re.Match[str]) -> str:
@@ -1362,6 +1377,7 @@ def _render_directives(
             variables=variables,
             runtime_token_registry=runtime_token_registry,
             raw_literals=raw_literals,
+            catalog_reader=catalog_reader,
         )
 
     return _DIRECTIVE_RE.sub(replace, scoped_template)
