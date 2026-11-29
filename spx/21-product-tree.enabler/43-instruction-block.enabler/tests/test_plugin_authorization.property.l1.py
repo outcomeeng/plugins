@@ -1,4 +1,8 @@
-"""Root authorization follows catalog changes independently of plugin roles."""
+"""Root authorization follows catalog changes independently of plugin roles.
+
+In process: each generated checkout lives in memory. The scenario
+``catalog-plugin-list`` renders from a real catalog file.
+"""
 
 from outcomeeng_testing.harnesses.plugin_authorization import (
     PluginAuthorizationObservation,
