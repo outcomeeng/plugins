@@ -25,10 +25,11 @@ import json
 import os
 import re
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import Protocol
 
 SCHEMA_VERSION = 1
 DESCRIPTION = "Convert product-tree citations to tree-absolute Markdown links."
@@ -111,11 +112,49 @@ class ConversionError(Exception):
         self.rewritten = rewritten
 
 
+class TreeView(Protocol):
+    """The two questions a conversion asks of the tree a citation names."""
+
+    def exists(self, path: Path) -> bool: ...
+
+    def is_dir(self, path: Path) -> bool: ...
+
+
+class DiskTree:
+    """The tree on disk."""
+
+    def exists(self, path: Path) -> bool:
+        return path.exists()
+
+    def is_dir(self, path: Path) -> bool:
+        return path.is_dir()
+
+
+class MemoryTree:
+    """A tree held as file paths, each directory implied by the files beneath it."""
+
+    def __init__(self, files: frozenset[Path]) -> None:
+        self._files = files
+        self._directories = frozenset(
+            parent for file in files for parent in file.parents
+        )
+
+    def exists(self, path: Path) -> bool:
+        return path in self._files or path in self._directories
+
+    def is_dir(self, path: Path) -> bool:
+        return path in self._directories
+
+
+DISK_TREE = DiskTree()
+
+
 @dataclass(frozen=True)
 class FileContext:
     root: Path
     file: Path
     node_directory: Path
+    tree: TreeView = DISK_TREE
 
 
 def has_placeholder(path: str) -> bool:
@@ -155,7 +194,7 @@ def resolve_target(context: FileContext, path: str) -> Path | None:
     else:
         candidate = context.file.parent / path
     target = Path(os.path.normpath(candidate))
-    if not target.is_relative_to(context.root) or not target.exists():
+    if not target.is_relative_to(context.root) or not context.tree.exists(target):
         return None
     return target
 
@@ -168,7 +207,7 @@ def reaches_into_descendant(context: FileContext, target: Path) -> bool:
     if not target.is_relative_to(context.node_directory):
         return False
     parts = target.relative_to(context.node_directory).parts
-    directories = parts if target.is_dir() else parts[:-1]
+    directories = parts if context.tree.is_dir(target) else parts[:-1]
     return any(NODE_DIRECTORY.match(part) for part in directories)
 
 
@@ -350,24 +389,70 @@ def markdown_files(root: Path, paths: Sequence[str]) -> list[Path]:
     return sorted(files, key=lambda file: file.relative_to(root).as_posix())
 
 
-def convert_tree(
-    root: Path, paths: Sequence[str] = (PRODUCT_TREE_DIRECTORY,)
+def convert_documents(
+    root: Path,
+    files: Sequence[Path],
+    tree: TreeView,
+    read: Callable[[Path], str],
+    write: Callable[[Path, str], None],
 ) -> ConversionResult:
+    """Convert each file in order, reading and writing it through the given calls."""
     rewritten: list[str] = []
     findings: list[Finding] = []
-    for file in markdown_files(root, paths):
+    for file in files:
         name = file.relative_to(root).as_posix()
-        context = FileContext(root, file, locate_node_directory(root, file))
+        context = FileContext(root, file, locate_node_directory(root, file), tree)
         try:
-            original = file.read_bytes().decode("utf-8")
+            original = read(file)
             converted, file_findings = convert_text(context, original)
             findings.extend(file_findings)
             if converted != original:
-                file.write_bytes(converted.encode("utf-8"))
+                write(file, converted)
                 rewritten.append(name)
         except (OSError, UnicodeError) as cause:
             raise ConversionError(name, cause, tuple(rewritten)) from cause
     return ConversionResult(tuple(rewritten), tuple(findings))
+
+
+def convert_tree(
+    root: Path, paths: Sequence[str] = (PRODUCT_TREE_DIRECTORY,)
+) -> ConversionResult:
+    return convert_documents(
+        root,
+        markdown_files(root, paths),
+        DISK_TREE,
+        lambda file: file.read_bytes().decode("utf-8"),
+        lambda file, text: file.write_bytes(text.encode("utf-8")),
+    )
+
+
+def convert_files(
+    root: Path, files: Mapping[str, str]
+) -> tuple[dict[str, str], ConversionResult]:
+    """Convert every Markdown file beneath ``spx/`` of a tree held in memory.
+
+    ``files`` maps each file's path from ROOT to its text. Return the files after
+    the conversion and the result ``convert_tree`` reports for the same tree on
+    disk; nothing is read from or written to ROOT.
+    """
+    converted_files = dict(files)
+    prefix = f"{PRODUCT_TREE_DIRECTORY}/"
+
+    def write(file: Path, text: str) -> None:
+        converted_files[file.relative_to(root).as_posix()] = text
+
+    result = convert_documents(
+        root,
+        [
+            root / name
+            for name in sorted(files)
+            if name.startswith(prefix) and name.endswith(MARKDOWN_SUFFIX)
+        ],
+        MemoryTree(frozenset(root / name for name in files)),
+        lambda file: files[file.relative_to(root).as_posix()],
+        write,
+    )
+    return converted_files, result
 
 
 def render_result(result: ConversionResult) -> str:
