@@ -254,8 +254,6 @@ and the regenerated root guides and shipped trees carry it.
 - `tests/test_instruction_block.compliance.l1.py`: write a file, start a process
 - `tests/test_instruction_block.mapping.l1.py`: write a file
 - `tests/test_instruction_block.scenario.l1.py`: write a file, start a process
-- `tests/test_language_override.property.l1.py`: write a file, make a temporary directory
-- `tests/test_plugin_authorization.property.l1.py`: write a file, make a temporary directory
 
 **Impact:** Each run of these files starts processes or writes into temporary trees on the host every Position shares, so local and CI gates spend that load on every run.
 

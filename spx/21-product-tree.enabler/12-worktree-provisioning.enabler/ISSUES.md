@@ -77,7 +77,6 @@ Provisioning a fresh pool needs no migration: a bare clone and one `git worktree
 
 **Evidence:** A run of every `l1` test file of the Product Tree at commit `744cf8cf23`, traced through the Python audit events of each test's setup, call and teardown, records that these `l1` files cross a boundary [`l1-boundaries`](spx/31-outcomeeng.enabler/31-verification.enabler/31-test-verification.enabler/21-evidence-types.pdr.md) places at `l2`:
 
-- `tests/test_worktree_provisioning.property.l1.py`: write a file, start a process, make a temporary directory
 - `tests/test_worktree_provisioning.scenario.l1.py`: write a file, start a process, make a temporary directory
 
 **Impact:** Each run of these files starts processes or writes into temporary trees on the host every Position shares, so local and CI gates spend that load on every run.

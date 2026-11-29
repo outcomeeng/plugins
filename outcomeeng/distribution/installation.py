@@ -2392,8 +2392,19 @@ def persistent_roots(
 def catalog_plugin_names(catalog_path: Path) -> tuple[str, ...]:
     """Read and validate ordered plugin names from one committed catalog."""
     try:
-        document = cast(object, json.loads(catalog_path.read_text(encoding="utf-8")))
-    except (OSError, json.JSONDecodeError) as error:
+        text = catalog_path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError(
+            f"invalid marketplace catalog {catalog_path}: {error}"
+        ) from error
+    return catalog_plugin_names_from_text(text, catalog_path)
+
+
+def catalog_plugin_names_from_text(text: str, catalog_path: Path) -> tuple[str, ...]:
+    """Validate ordered plugin names from the text of the catalog at ``catalog_path``."""
+    try:
+        document = cast(object, json.loads(text))
+    except json.JSONDecodeError as error:
         raise ValueError(
             f"invalid marketplace catalog {catalog_path}: {error}"
         ) from error

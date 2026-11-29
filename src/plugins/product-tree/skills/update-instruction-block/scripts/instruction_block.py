@@ -518,6 +518,28 @@ def _parse_languages(value: str | None) -> tuple[str, ...]:
     )
 
 
+def unsupported_languages_error(value: str, template_text: str) -> str | None:
+    """Return the rejection of a ``--languages`` value, or None when the template allows it.
+
+    The rejection names each token outside the language set the template declares, then
+    every language the template declares.
+    """
+    allowed_languages = template_languages(template_text)
+    allowed_language_set = set(allowed_languages)
+    unsupported_languages = tuple(
+        language
+        for language in _parse_languages(value)
+        if language not in allowed_language_set
+    )
+    if not unsupported_languages:
+        return None
+    return (
+        "error: unsupported --languages token(s): "
+        f"{', '.join(unsupported_languages)}; allowed languages: "
+        f"{', '.join(allowed_languages)}"
+    )
+
+
 def normalize_languages(languages: Iterable[str]) -> tuple[str, ...]:
     """Return a canonical enabled-language set for rendering and staleness checks."""
     return tuple(sorted(set(languages)))
@@ -1802,20 +1824,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.languages is not None:
-        languages = _parse_languages(args.languages)
-        allowed_languages = template_languages(template_text)
-        allowed_language_set = set(allowed_languages)
-        unsupported_languages = tuple(
-            language for language in languages if language not in allowed_language_set
-        )
-        if unsupported_languages:
-            print(
-                "error: unsupported --languages token(s): "
-                f"{', '.join(unsupported_languages)}; allowed languages: "
-                f"{', '.join(allowed_languages)}",
-                file=sys.stderr,
-            )
+        rejection = unsupported_languages_error(args.languages, template_text)
+        if rejection is not None:
+            print(rejection, file=sys.stderr)
             return 2
+        languages = _parse_languages(args.languages)
     elif repo_root is not None:
         try:
             languages = detect_languages_from_tree(_spx_dir(repo_root))

@@ -7,7 +7,9 @@ invokes this module as
 Three layouts are recognized: a ``single`` working tree, a compliant bare-repo
 worktree ``pool``, and ``non-compliant`` (anything matching neither). The pure
 ``classify`` function decides a layout from ``GitFacts``; ``probe`` reads those
-facts from a real checkout with git; ``provision`` builds the pool — pushing a
+facts from a real checkout with git; the pure ``plan_pool_layout`` places the
+bare repository, the main checkout, each pool worktree, and ``.spx/`` in the
+container; ``provision`` builds that layout — pushing a
 prior checkout's local branches and tags to the remote, cloning the bare
 repository, adding the repository-name main checkout and detached pool
 worktrees, renaming an in-place prior checkout aside to a ``.migrate`` husk, and
@@ -25,9 +27,11 @@ and scp-like SSH origin URLs, pushes a prior checkout's local-only refs to the
 remote, carries a prior ``.spx/`` across byte-for-byte plus other gitignored
 paths into the main checkout, renames an in-place prior checkout aside, refuses
 a non-in-place provision into a container that already holds ``.spx/``, and
-designates the main checkout independent of the default branch; ``probe``
-classifies single, pool, no-origin, and misnamed-checkout layouts; every pool
-worktree resolves the one ``.spx/`` beside the git-common-dir.
+designates the main checkout independent of the default branch, and every
+pool worktree resolves the one ``.spx/`` beside the git-common-dir; ``probe``
+classifies single, pool, no-origin, and misnamed-checkout layouts. In process,
+``plan_pool_layout`` places ``.spx/`` beside the bare repository for every
+generated set of pool worktree names.
 """
 
 from __future__ import annotations
@@ -244,6 +248,36 @@ class ProvisionResult:
     prior_husk: Path | None = None
 
 
+@dataclass(frozen=True)
+class PoolLayout:
+    """Where a pool's parts sit in its container, before any of them exists."""
+
+    bare_dir: Path
+    main_worktree: Path
+    pool_worktrees: tuple[Path, ...]
+    spx_dir: Path
+
+
+def plan_pool_layout(
+    container: Path, repo_name: str, pool_worktree_names: tuple[str, ...]
+) -> PoolLayout:
+    """Place the parts of a ``repo_name`` pool in ``container``.
+
+    The bare repository is ``{repo}.git`` and every worktree is added from it, so
+    it is the git-common-dir of the main checkout and of each pool worktree. The
+    ``.spx/`` directory sits beside it, where every worktree of the pool resolves
+    it. The main checkout is the repository-name sibling, and each pool worktree
+    the sibling its name gives.
+    """
+    bare_dir = container / f"{repo_name}.git"
+    return PoolLayout(
+        bare_dir=bare_dir,
+        main_worktree=container / repo_name,
+        pool_worktrees=tuple(container / name for name in pool_worktree_names),
+        spx_dir=bare_dir.parent / ".spx",
+    )
+
+
 def _carry_gitignored(prior: Path, container: Path, main_worktree: Path) -> Path:
     """Move ``prior``'s gitignored artifacts into the new pool, return ``.spx/``.
 
@@ -340,7 +374,8 @@ def provision(
         _git(from_checkout, "push", "--quiet", "origin", "--all")
         _git(from_checkout, "push", "--quiet", "origin", "--tags")
 
-    main_worktree = container / repo_name
+    layout = plan_pool_layout(container, repo_name, pool_worktree_names)
+    main_worktree = layout.main_worktree
     prior_husk: Path | None = None
     if from_checkout is not None and from_checkout.resolve() == container.resolve():
         prior_husk = from_checkout.with_name(f"{from_checkout.name}.migrate")
@@ -362,12 +397,12 @@ def provision(
     # half-built pool behind. An in-place migration recreated the container empty
     # above, so container/.spx cannot pre-exist then — this guard only fires for a
     # non-in-place provision into a container that already holds .spx/.
-    if from_checkout is not None and (container / ".spx").exists():
+    if from_checkout is not None and layout.spx_dir.exists():
         raise FileExistsError(
-            f"{container / '.spx'} already exists; cannot carry the prior checkout's "
+            f"{layout.spx_dir} already exists; cannot carry the prior checkout's "
             f".spx/ into a container that already holds one"
         )
-    bare_dir = container / f"{repo_name}.git"
+    bare_dir = layout.bare_dir
     subprocess.run(
         ["git", "clone", "--quiet", "--bare", origin_url, str(bare_dir)],
         check=True,
@@ -392,9 +427,7 @@ def provision(
         default_branch,
     )
 
-    pool_worktrees: list[Path] = []
-    for name in pool_worktree_names:
-        worktree = container / name
+    for worktree in layout.pool_worktrees:
         _git(
             bare_dir,
             "worktree",
@@ -404,19 +437,18 @@ def provision(
             str(worktree),
             f"origin/{default_branch}",
         )
-        pool_worktrees.append(worktree)
 
     if from_checkout is not None:
         spx_dir = _carry_gitignored(from_checkout, container, main_worktree)
     else:
-        spx_dir = container / ".spx"
+        spx_dir = layout.spx_dir
         spx_dir.mkdir(exist_ok=True)
 
     return ProvisionResult(
         container=container,
         bare_dir=bare_dir,
         main_worktree=main_worktree,
-        pool_worktrees=tuple(pool_worktrees),
+        pool_worktrees=layout.pool_worktrees,
         spx_dir=spx_dir,
         prior_husk=prior_husk,
     )

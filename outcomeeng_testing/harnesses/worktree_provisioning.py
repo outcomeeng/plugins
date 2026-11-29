@@ -5,6 +5,9 @@ Exposes:
 - ``load_init_worktrees_module``. An importlib loader for ``init_worktrees.py``.
   The module ships under a runtime-substituted plugin skill directory and is not
   importable by package name; tests load it through ``importlib`` instead.
+- ``for_all_pool_layouts``. Replayable generated pool layout cases, each handed
+  to the typed test's assertion with the layout ``plan_pool_layout`` places,
+  in process.
 - ``provisioning_env``. A context manager yielding a :class:`ProvisioningEnv`
   backed by a bare ``origin`` remote — ``{repo_name}.git`` (default ``repo``) on
   ``default_branch`` (default ``main``), each overridable so a test can exercise
@@ -15,12 +18,14 @@ Exposes:
   provision the pool into.
 
 The harness owns the git lifecycle (the remote, the seed commit, temporary
-directories, and teardown on every exit path); it owns no expected outputs and
-does not call the behavior under test. Tests construct the system-under-test's
-inputs from these handles and assert against its returned values.
+directories, and teardown on every exit path) and the property's seed, run
+count, and replay path; it owns no expected outputs. Tests construct the
+system-under-test's inputs from these handles and assert against its returned
+values.
 
-Exception case: none. These are real local git repositories (L1: git plus tmp
-dirs), not test doubles.
+Exception case: none. The environment holds real local git repositories (`l2`:
+git plus temporary directories), not test doubles; the layout property starts
+no process and touches no file.
 """
 
 from __future__ import annotations
@@ -28,12 +33,22 @@ from __future__ import annotations
 import importlib.util
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType
+from typing import Any, Final
+
+from hypothesis import given, seed, settings
+
+from outcomeeng_testing.generators.worktree_provisioning import (
+    PoolLayoutCase,
+    pool_layout_cases,
+)
+from outcomeeng_testing.harnesses.property_evidence import run_replayable_property
+from outcomeeng_testing.hypothesis_profiles import profile_examples
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 INIT_WORKTREES_MODULE_PATH = (
@@ -45,6 +60,13 @@ INIT_WORKTREES_MODULE_PATH = (
     / "init-worktrees"
     / "scripts"
     / "init_worktrees.py"
+)
+
+POOL_LAYOUT_PROPERTY_SEED: Final = 20261128
+POOL_LAYOUT_PROPERTY_EXAMPLES: Final = 100
+POOL_LAYOUT_PROPERTY_REPLAY: Final = (
+    "just test spx/21-product-tree.enabler/12-worktree-provisioning.enabler/tests/"
+    "test_worktree_provisioning.property.l1.py"
 )
 
 
@@ -64,6 +86,30 @@ def load_init_worktrees_module() -> ModuleType:
     sys.modules["init_worktrees"] = module
     spec.loader.exec_module(module)
     return module
+
+
+def for_all_pool_layouts(assertion: Callable[[PoolLayoutCase, Any], None]) -> None:
+    """Hand each generated case and the layout planned for it to the assertion."""
+    plan_pool_layout = load_init_worktrees_module().plan_pool_layout
+
+    @seed(POOL_LAYOUT_PROPERTY_SEED)
+    @settings(
+        max_examples=profile_examples(POOL_LAYOUT_PROPERTY_EXAMPLES),
+        deadline=None,
+        print_blob=True,
+    )
+    @given(case=pool_layout_cases())
+    def run_cases(case: PoolLayoutCase) -> None:
+        assertion(
+            case,
+            plan_pool_layout(case.container, case.repo_name, case.pool_worktree_names),
+        )
+
+    run_replayable_property(
+        run_cases,
+        seed_value=POOL_LAYOUT_PROPERTY_SEED,
+        replay_path=POOL_LAYOUT_PROPERTY_REPLAY,
+    )
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -295,6 +341,7 @@ def upstream_ref(path: Path) -> str:
 
 __all__ = [
     "ProvisioningEnv",
+    "for_all_pool_layouts",
     "git_common_dir",
     "head_sha",
     "is_bare_repo",

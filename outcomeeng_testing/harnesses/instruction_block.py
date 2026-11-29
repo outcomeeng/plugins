@@ -16,7 +16,10 @@ Exposes resource and execution infrastructure for generated cases:
   the template text the source-owned presence markers wrap, so the typed mapping file judges
   whether that section belongs in a render without restating its heading.
 - ``for_all_unsupported_language_overrides``. Searches unsupported language tokens with
-  replayable property-run settings and passes each observation to the typed property's invariant.
+  replayable property-run settings, judges each in process through the rejection the CLI
+  prints, and passes each observation to the typed property's invariant.
+- ``run_cli_language_override``. Runs the shipped CLI's ``main`` once with ``--write`` and
+  one ``--languages`` value over an empty temporary repository root.
 
 Pure render and parse checks use document strings. CLI-edge checks materialize
 only invocation-owned temporary repositories and clean them on exit.
@@ -166,12 +169,20 @@ class RouterSpacingObservation:
 
 @dataclass(frozen=True)
 class LanguageOverrideObservation:
-    """One generated unsupported-language CLI result observed by property evidence."""
+    """One generated unsupported-language token and the rejection the CLI prints for it."""
 
     token: str
     supported_languages: tuple[str, ...]
+    rejection: str | None
+
+
+@dataclass(frozen=True)
+class LanguageOverrideRun:
+    """One CLI run with ``--write`` and a ``--languages`` value."""
+
     returncode: int
     stderr: str
+    root_files: tuple[str, ...]
 
 
 def root_instruction_topology_only_claude() -> RootInstructionTopology:
@@ -443,6 +454,27 @@ def load_instruction_block_module() -> ModuleType:
     return load_shipped_module("instruction_block", INSTRUCTION_BLOCK_MODULE_PATH)
 
 
+def run_cli_language_override(languages: str) -> LanguageOverrideRun:
+    """Run the shipped CLI with ``--write`` and ``--languages`` over an empty repository root.
+
+    The run calls the CLI's ``main`` with the canonical template and reports the exit code,
+    the stderr, and the names of the files the repository root holds once ``main`` returns.
+    """
+    stderr = io.StringIO()
+    with TemporaryDirectory() as directory, redirect_stderr(stderr):
+        repo_root = pathlib.Path(directory).resolve()
+        returncode = run_generator_write(
+            load_instruction_block_module(),
+            repo_root,
+            canonical_template_path(),
+            languages=languages,
+        )
+        root_files = tuple(sorted(path.name for path in repo_root.iterdir()))
+    return LanguageOverrideRun(
+        returncode=returncode, stderr=stderr.getvalue(), root_files=root_files
+    )
+
+
 def run_script_with_agent_tokens_file(
     scratch: pathlib.Path, *, tokens: str | None, make_directory: bool = False
 ) -> subprocess.CompletedProcess[str]:
@@ -669,24 +701,16 @@ def for_all_unsupported_language_overrides(
 ) -> None:
     """Bind generated unsupported tokens while the typed test owns the invariant."""
     module = load_instruction_block_module()
-    supported_languages = template_declared_languages(read_canonical_template())
+    template_text = read_canonical_template()
+    supported_languages = template_declared_languages(template_text)
 
     @given(token=unsupported_language_tokens(supported_languages))
     def generated_assertion(token: str) -> None:
-        stderr = io.StringIO()
-        with TemporaryDirectory() as directory, redirect_stderr(stderr):
-            result = run_generator_write(
-                module,
-                pathlib.Path(directory).resolve(),
-                canonical_template_path(),
-                languages=token,
-            )
         assertion(
             LanguageOverrideObservation(
                 token=token,
                 supported_languages=supported_languages,
-                returncode=result,
-                stderr=stderr.getvalue(),
+                rejection=module.unsupported_languages_error(token, template_text),
             )
         )
 

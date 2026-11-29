@@ -10,6 +10,12 @@ A version missing below shipped without an entry. Read the gap as an absent entr
 
 An entry is written by the changeset that ships the change. A later changeset adds one only for a release its own diff modifies or reverses, and names that release's commit — the entry is then checkable against the diff carrying it. The entry covers that commit whole, because checkability comes from naming a commit a reader can open rather than from matching lines; a commit large enough that this reaches unfamiliar content is a commit whose entry belongs to whoever shipped it. Any other backfill reconstructs what a release's consumers needed from commits and diffs alone, which produces a guess, and a guess in this file is indistinguishable from a record. A gap not reachable that way stays open.
 
+## 0.115.25
+
+### Changed
+
+- **`/migrate-3-to-4` converts a tree held in memory.** `convert_links.py` exposes `convert_files`, which takes the files of a product root as texts keyed by path and returns the converted texts with the rewritten list and the unconvertible citations its command line reports for the same tree on disk. The command line itself behaves as before.
+
 ## 0.115.24
 
 ### Fixed

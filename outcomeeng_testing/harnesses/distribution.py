@@ -1,10 +1,20 @@
-"""Resource lifecycle and observations for distribution evidence."""
+"""Resource lifecycle and observations for distribution evidence.
+
+``for_all_plugin_skill_collections`` hands each generated plugin-to-skills mapping
+and the skill directory names ``collect_skills`` returns for it to the typed
+test's assertion. The collection reads an in-memory tree of built plugins: no
+file is written and no directory is made.
+
+Exception case: the in-memory tree is a controlled implementation of the
+collection's reads under the Stage 5 combinatorial-cost exception; the
+scenarios of skill collection read built plugins from disk.
+"""
 
 from __future__ import annotations
 
 import tempfile
 import tomllib
-from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from typing import Final, cast
 
@@ -45,6 +55,7 @@ from outcomeeng.distribution.contracts import (
     Target,
 )
 from outcomeeng.distribution.distribute import (
+    SkillTree,
     clean_description,
     clear_repo_contents,
     collect_skills,
@@ -200,14 +211,75 @@ def skill_copy_skips_broken_symlinks() -> bool:
         )
 
 
-def skill_collection_union_holds() -> bool:
-    """Run the generated multi-plugin union property."""
+class MemorySkillTree:
+    """Built plugins held as file texts, each directory implied by its files."""
+
+    def __init__(self, files: dict[Path, str]) -> None:
+        self._files = files
+        self._directories = frozenset(
+            parent for file in files for parent in file.parents
+        )
+
+    def is_dir(self, path: Path) -> bool:
+        return path in self._directories
+
+    def exists(self, path: Path) -> bool:
+        return path in self._files or path in self._directories
+
+    def children(self, path: Path) -> list[Path]:
+        return sorted(
+            {
+                entry
+                for entry in (*self._files, *self._directories)
+                if entry.parent == path and entry != path
+            }
+        )
+
+    def read_text(self, path: Path) -> str:
+        return self._files[path]
+
+
+# The root of the in-memory tree; nothing is read from or written to this path.
+MEMORY_MONOREPO_ROOT: Final = Path("/monorepo")
+
+
+def for_all_plugin_skill_collections(
+    assertion: Callable[[dict[str, tuple[str, ...]], tuple[str, ...]], None],
+) -> None:
+    """Hand each generated mapping and the skill directory names collected for it."""
+    scenario = distribution_scenarios()[0]
+
+    @seed(DISTRIBUTION_PROPERTY_SEED)
+    @settings(
+        max_examples=profile_examples(DISTRIBUTION_PROPERTY_EXAMPLES),
+        deadline=None,
+        print_blob=True,
+    )
+    @given(plugin_skills=plugin_skill_mapping_strategy())
+    def run_cases(plugin_skills: dict[str, tuple[str, ...]]) -> None:
+        files = {
+            _skill_root(MEMORY_MONOREPO_ROOT, plugin_name, skill_name)
+            / SKILL_FILENAME: _skill_text(scenario, skill_name)
+            for plugin_name, skill_names in plugin_skills.items()
+            for skill_name in skill_names
+        }
+        tree: SkillTree = MemorySkillTree(files)
+        collected = collect_skills(
+            list(plugin_skills), monorepo_root=MEMORY_MONOREPO_ROOT, tree=tree
+        )
+        assertion(
+            plugin_skills,
+            tuple(
+                cast("str", skill[COLLECTED_SKILL_DIR_NAME_FIELD])
+                for skill in collected
+            ),
+        )
+
     run_replayable_property(
-        _generated_skill_collection_union_holds,
+        run_cases,
         seed_value=DISTRIBUTION_PROPERTY_SEED,
         replay_path=DISTRIBUTION_PROPERTY_REPLAY_PATH,
     )
-    return True
 
 
 def distribution_workflow_uses_runtime_and_source_paths() -> bool:
@@ -240,39 +312,6 @@ def distribution_workflow_uses_project_python() -> bool:
     )
 
 
-@seed(DISTRIBUTION_PROPERTY_SEED)
-@settings(
-    max_examples=profile_examples(DISTRIBUTION_PROPERTY_EXAMPLES),
-    deadline=None,
-    print_blob=True,
-)
-@given(plugin_skills=plugin_skill_mapping_strategy())
-def _generated_skill_collection_union_holds(
-    plugin_skills: dict[str, tuple[str, ...]],
-) -> None:
-    scenario = distribution_scenarios()[0]
-    with tempfile.TemporaryDirectory() as temporary_directory:
-        root = Path(temporary_directory)
-        expected = Counter(
-            skill_name
-            for skill_names in plugin_skills.values()
-            for skill_name in skill_names
-        )
-        for plugin_name, skill_names in plugin_skills.items():
-            for skill_name in skill_names:
-                _create_skill(
-                    root,
-                    scenario,
-                    skill_name,
-                    plugin_name=plugin_name,
-                )
-        result = collect_skills(list(plugin_skills), monorepo_root=root)
-        actual = Counter(
-            cast("str", skill[COLLECTED_SKILL_DIR_NAME_FIELD]) for skill in result
-        )
-        assert actual == expected
-
-
 def _create_skill(
     root: Path,
     scenario: DistributionScenario,
@@ -282,6 +321,11 @@ def _create_skill(
 ) -> Path:
     skill_root = _skill_root(root, plugin_name or scenario.plugin, skill_name)
     skill_root.mkdir(parents=True)
+    (skill_root / SKILL_FILENAME).write_text(_skill_text(scenario, skill_name))
+    return skill_root
+
+
+def _skill_text(scenario: DistributionScenario, skill_name: str) -> str:
     frontmatter = yaml.safe_dump(
         {
             SKILL_NAME_FIELD: skill_name,
@@ -289,11 +333,10 @@ def _create_skill(
         },
         sort_keys=True,
     )
-    (skill_root / SKILL_FILENAME).write_text(
+    return (
         f"{FRONTMATTER_DELIMITER}\n{frontmatter}{FRONTMATTER_DELIMITER}\n"
         f"{scenario.content}"
     )
-    return skill_root
 
 
 def _skill_root(root: Path, plugin_name: str, skill_name: str) -> Path:

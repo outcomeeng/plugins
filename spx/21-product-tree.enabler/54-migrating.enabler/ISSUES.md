@@ -22,7 +22,6 @@
 
 - `tests/test_migrating.compliance.l1.py`: write a file, start a process, make a temporary directory
 - `tests/test_migrating.mapping.l1.py`: write a file, start a process, make a temporary directory
-- `tests/test_migrating.property.l1.py`: write a file, start a process, make a temporary directory
 - `tests/test_migrating.scenario.l1.py`: write a file, start a process, make a temporary directory
 
 **Impact:** Each run of these files starts processes or writes into temporary trees on the host every Position shares, so local and CI gates spend that load on every run.

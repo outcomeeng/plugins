@@ -11,10 +11,16 @@ Exposes:
 - ``copied_tree`` and ``converted_copy``. Copy a fixture tree into a temporary
   directory and run the script over the copy through its command-line boundary.
 - ``tree_files``. The bytes of every file under a root, keyed by path.
-- ``exercise_generated_trees``. Replayable generated trees, each converted twice.
+- ``exercise_generated_trees``. Replayable generated trees, each converted twice
+  in process through ``convert_files``, which holds the tree in memory: no file is
+  written and no process starts.
 
 The harness owns temporary resources, subprocess execution, and replay
 configuration. Executed test files own every expectation and assertion.
+
+Exception case: the generated property converts an in-memory tree under the
+Stage 5 combinatorial-cost exception; the scenario, mapping and compliance
+tests run the script over trees on disk through its command-line boundary.
 """
 
 from __future__ import annotations
@@ -100,11 +106,36 @@ class ConvertedCopy:
 
 
 @dataclass(frozen=True)
-class ConversionPass:
-    """One conversion run and the tree it left behind."""
+class MemoryConversionPass:
+    """One in-memory conversion of a tree: the files it left and what it reported."""
 
-    files: dict[str, bytes]
-    observation: ConversionObservation
+    files: dict[str, str]
+    rewritten: tuple[str, ...]
+    unconvertible: tuple[UnconvertibleCitation, ...]
+
+
+# The product root of a generated tree; nothing is read from or written to it.
+MEMORY_PRODUCT_ROOT: Final = Path("/product")
+
+
+def convert_in_memory(files: dict[str, str]) -> MemoryConversionPass:
+    """Convert a tree held in memory once, through the script's ``convert_files``."""
+    converted, result = load_link_conversion_module().convert_files(
+        MEMORY_PRODUCT_ROOT, files
+    )
+    return MemoryConversionPass(
+        files=converted,
+        rewritten=tuple(result.rewritten),
+        unconvertible=tuple(
+            UnconvertibleCitation(
+                file=finding.file,
+                line=finding.line,
+                form=finding.form,
+                target=finding.target,
+            )
+            for finding in result.unconvertible
+        ),
+    )
 
 
 def _load_source_module(name: str, path: Path) -> ModuleType:
@@ -203,7 +234,7 @@ def converted_copy(source: Path) -> Iterator[ConvertedCopy]:
 
 
 def exercise_generated_trees(
-    assert_case: Callable[[ConversionPass, ConversionPass], None],
+    assert_case: Callable[[MemoryConversionPass, MemoryConversionPass], None],
 ) -> None:
     """Supply each generated tree's first and second conversion to the assertion."""
     node_kinds = load_link_conversion_module().NODE_KINDS
@@ -216,16 +247,8 @@ def exercise_generated_trees(
     )
     @given(tree=link_conversion_trees(node_kinds))
     def run_cases(tree: GeneratedTree) -> None:
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for relative_path, content in tree.files.items():
-                path = root / relative_path
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(content, encoding="utf-8")
-            first_observation = convert_product_root(root)
-            first = ConversionPass(tree_files(root), first_observation)
-            second_observation = convert_product_root(root)
-            second = ConversionPass(tree_files(root), second_observation)
+        first = convert_in_memory(tree.files)
+        second = convert_in_memory(first.files)
         assert_case(first, second)
 
     run_replayable_property(
