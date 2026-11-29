@@ -19,7 +19,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 import yaml
 
@@ -50,9 +50,39 @@ def load_config() -> dict[str, Any]:
         return cast("dict[str, Any]", yaml.safe_load(f))
 
 
-def parse_skill_frontmatter(skill_md: Path) -> dict[str, str]:
-    """Extract name and description from SKILL.md YAML frontmatter."""
-    text = skill_md.read_text()
+class SkillTree(Protocol):
+    """The reads skill collection makes of the tree that holds the built plugins."""
+
+    def is_dir(self, path: Path) -> bool: ...
+
+    def exists(self, path: Path) -> bool: ...
+
+    def children(self, path: Path) -> list[Path]: ...
+
+    def read_text(self, path: Path) -> str: ...
+
+
+class DiskSkillTree:
+    """The built plugins on disk."""
+
+    def is_dir(self, path: Path) -> bool:
+        return path.is_dir()
+
+    def exists(self, path: Path) -> bool:
+        return path.exists()
+
+    def children(self, path: Path) -> list[Path]:
+        return list(path.iterdir())
+
+    def read_text(self, path: Path) -> str:
+        return path.read_text()
+
+
+DISK_SKILL_TREE = DiskSkillTree()
+
+
+def skill_frontmatter_from_text(text: str, skill_md: Path) -> dict[str, str]:
+    """Extract name and description from the text of the SKILL.md at ``skill_md``."""
     if not text.startswith(FRONTMATTER_DELIMITER):
         return {}
     delimiter_length = len(FRONTMATTER_DELIMITER)
@@ -68,25 +98,26 @@ def collect_skills(
     plugins: list[str],
     *,
     monorepo_root: Path | None = None,
+    tree: SkillTree = DISK_SKILL_TREE,
 ) -> list[dict[str, Any]]:
-    """Collect all skill directories from the given plugins."""
+    """Collect all skill directories from the given plugins, read through ``tree``."""
     repository_root = monorepo_root if monorepo_root is not None else MONOREPO_ROOT
     skills = []
     for plugin_name in plugins:
         skills_dir = (
             repository_root / CLAUDE_DIST_RELATIVE / plugin_name / SKILLS_SUBDIR_NAME
         )
-        if not skills_dir.is_dir():
+        if not tree.is_dir(skills_dir):
             print(f"  Warning: {skills_dir} does not exist, skipping")
             continue
-        for skill_dir in sorted(skills_dir.iterdir()):
-            if not skill_dir.is_dir():
+        for skill_dir in sorted(tree.children(skills_dir)):
+            if not tree.is_dir(skill_dir):
                 continue
             skill_md = skill_dir / SKILL_FILENAME
-            if not skill_md.exists():
+            if not tree.exists(skill_md):
                 print(f"  Warning: {skill_dir} has no SKILL.md, skipping")
                 continue
-            meta = parse_skill_frontmatter(skill_md)
+            meta = skill_frontmatter_from_text(tree.read_text(skill_md), skill_md)
             skills.append(
                 {
                     COLLECTED_SKILL_SOURCE_FIELD: skill_dir,
