@@ -32,7 +32,7 @@ from outcomeeng.validation.infrastructure_index import (
     TESTS_DIRECTORY_NAME,
     InfrastructureIndex,
     InfrastructureReach,
-    index_test_infrastructure,
+    index_first_party,
 )
 from outcomeeng_testing.generators.infrastructure_index import import_chains
 from outcomeeng_testing.harnesses.property_evidence import run_replayable_property
@@ -96,7 +96,7 @@ class SyntheticRepository:
     def index(self) -> InfrastructureIndex:
         """Build the static import index over the repository."""
 
-        return index_test_infrastructure(self.root, package=self.package)
+        return index_first_party(self.root, packages=(self.package,))
 
 
 def executed_test_path(node: str, name: str, level: str = EXECUTION_LEVEL_L1) -> str:
@@ -352,4 +352,4 @@ def repository_reach(module_file: str) -> RepositoryReach:
     """Index this checkout and return the repository-relative path of ``module_file``."""
 
     path = Path(module_file).resolve().relative_to(REPOSITORY_ROOT).as_posix()
-    return RepositoryReach(path=path, index=index_test_infrastructure(REPOSITORY_ROOT))
+    return RepositoryReach(path=path, index=index_first_party(REPOSITORY_ROOT))

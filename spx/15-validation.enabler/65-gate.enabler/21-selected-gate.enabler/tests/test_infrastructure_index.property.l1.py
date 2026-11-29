@@ -16,7 +16,7 @@ def test_every_module_in_an_import_chain_reaches_the_test(
     sources = chain_sources(chain)
 
     index = build_infrastructure_index(
-        package=sources.package,
+        packages=(sources.package,),
         module_sources=sources.module_sources,
         test_sources=sources.test_sources,
     )

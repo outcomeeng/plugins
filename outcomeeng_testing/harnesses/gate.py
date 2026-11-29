@@ -68,11 +68,13 @@ from outcomeeng.validation.selected_gate import (
     GIT_DIFF_UNSTAGED_ARGV,
     GIT_DISCOVERY_FAILURE_EXIT_CODE,
     GIT_LS_UNTRACKED_ARGV,
+    ReuseLookup,
     collect_changed_paths,
 )
 from outcomeeng.validation.selected_gate import (
     run_selected_check as production_run_selected_check,
 )
+from outcomeeng.validation.result_reuse import Reuse
 from outcomeeng_testing.generators.gate import (
     SELECTED_GATE_PYTHON_SOURCE_PATH,
     SELECTED_GATE_PYTHON_TEST_PATH,
@@ -248,14 +250,24 @@ def run_selected_check(
     repo: Path,
     runner: RecordingGitRunner,
 ) -> int:
-    """Run the selected gate against the harness-owned base ref."""
+    """Run the selected gate against the harness-owned base ref, reusing no result."""
     return production_run_selected_check(
         spawner=spawner,
         sink=sink,
         repo=repo,
         base_ref=DEFAULT_BASE_REF,
         runner=runner,
+        reuse_lookup=no_reuse_lookup,
     )
+
+
+def no_reuse_lookup(repo: Path) -> ReuseLookup:
+    """Return a reuse decision that reuses no recorded result."""
+
+    def lookup(test_file: str, /) -> Reuse | None:
+        return None
+
+    return lookup
 
 
 def _selected_gate_name_status_output(
@@ -298,7 +310,7 @@ def selected_gate_reach_index() -> InfrastructureIndex:
     """
 
     return build_infrastructure_index(
-        package=TEST_INFRASTRUCTURE_PACKAGE, module_sources={}, test_sources={}
+        packages=(TEST_INFRASTRUCTURE_PACKAGE,), module_sources={}, test_sources={}
     )
 
 

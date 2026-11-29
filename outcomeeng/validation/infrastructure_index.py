@@ -1,32 +1,40 @@
-"""Static import index deciding how far a test-infrastructure change reaches.
+"""Static import index deciding how far a first-party module change reaches.
 
-The index records which test-infrastructure modules each executed test and
-each other test-infrastructure module imports, derived from ``ast`` over the
-source text. It never imports or executes the modules it indexes. The planner
-receives the index as a value; only the command edge builds one from a
-repository root.
+The index records which first-party modules — the modules of ``outcomeeng``,
+``outcomeeng_evals``, and ``outcomeeng_testing`` — each executed test, each
+``conftest.py``, and each other first-party module imports, derived from
+``ast`` over the source text. It never imports or executes the modules it
+indexes. The planner receives the index as a value; only the command edge
+builds one from a repository root.
 """
 
 from __future__ import annotations
 
 import ast
-from collections.abc import Collection, Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Final
 
 TEST_INFRASTRUCTURE_PACKAGE: Final = "outcomeeng_testing"
+FIRST_PARTY_PACKAGES: Final = (
+    "outcomeeng",
+    "outcomeeng_evals",
+    TEST_INFRASTRUCTURE_PACKAGE,
+)
 PRODUCT_TREE_ROOT: Final = "spx"
 TESTS_DIRECTORY_NAME: Final = "tests"
 CONFTEST_FILENAME: Final = "conftest.py"
 PACKAGE_INIT_FILENAME: Final = "__init__.py"
 PYTHON_SUFFIX: Final = ".py"
 EXECUTED_TEST_PREFIX: Final = "test_"
+# The directory a repository-root `conftest.py` governs.
+REPOSITORY_ROOT_DIRECTORY: Final = ""
 
 
 class InfrastructureReach(StrEnum):
-    """How far a changed test-infrastructure path reaches into executed tests."""
+    """How far a changed first-party path reaches into executed tests."""
 
     NODE_LOCAL = "node-local"
     SHARED = "shared"
@@ -36,37 +44,44 @@ class InfrastructureReach(StrEnum):
 
 @dataclass(frozen=True)
 class ReachReport:
-    """The reach of one changed test-infrastructure path."""
+    """The reach of one changed first-party path.
+
+    ``nodes`` holds the Node of each executed test the path reaches, and
+    ``conftest_directories`` the directory of each ``conftest.py`` it
+    reaches, ``""`` for the repository root: every test beneath such a
+    directory runs under that conftest.
+    """
 
     path: str
     kind: InfrastructureReach
     tests: tuple[str, ...]
     nodes: tuple[str, ...]
+    conftest_directories: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class InfrastructureIndex:
-    """Import dependencies of executed tests and test-infrastructure modules.
+    """Import dependencies of executed tests and first-party modules.
 
-    ``module_dependencies`` maps each test-infrastructure module to the
-    test-infrastructure modules it imports. ``test_dependencies`` maps each
-    executed test path to the test-infrastructure modules it imports.
-    ``conftest_dependencies`` holds the modules any ``conftest.py`` imports.
+    ``module_dependencies`` maps each first-party module to the first-party
+    modules it imports. ``test_dependencies`` maps each executed test path to
+    the first-party modules it imports. ``conftest_dependencies`` maps each
+    ``conftest.py`` path to the first-party modules it imports.
     """
 
-    package: str
+    packages: tuple[str, ...]
     modules: frozenset[str]
     module_dependencies: Mapping[str, frozenset[str]]
     test_dependencies: Mapping[str, frozenset[str]]
-    conftest_dependencies: frozenset[str]
+    conftest_dependencies: Mapping[str, frozenset[str]]
 
     def module_for_path(self, path: str) -> str | None:
         """Return the module name a repository-relative path denotes, or None."""
 
-        return module_name_for_path(path, package=self.package)
+        return module_name_for_path(path, packages=self.packages)
 
     def dependents(self, module: str) -> frozenset[str]:
-        """Return ``module`` plus every test-infrastructure module reaching it."""
+        """Return ``module`` plus every first-party module reaching it."""
 
         closure = {module}
         frontier = [module]
@@ -90,13 +105,25 @@ class InfrastructureIndex:
             )
         )
 
+    def reaching_conftests(self, module: str) -> tuple[str, ...]:
+        """Return each ``conftest.py`` that imports ``module`` directly or transitively."""
+
+        closure = self.dependents(module)
+        return tuple(
+            sorted(
+                path
+                for path, dependencies in self.conftest_dependencies.items()
+                if dependencies & closure
+            )
+        )
+
     def reaches_conftest(self, module: str) -> bool:
         """Return whether any ``conftest.py`` imports ``module`` directly or transitively."""
 
-        return bool(self.conftest_dependencies & self.dependents(module))
+        return bool(self.reaching_conftests(module))
 
     def reach(self, path: str) -> ReachReport:
-        """Classify how far a changed path under the package reaches."""
+        """Classify how far a changed path under a first-party package reaches."""
 
         module = self.module_for_path(path)
         if module is None:
@@ -105,19 +132,48 @@ class InfrastructureIndex:
             )
         tests = self.reaching_tests(module)
         nodes = tuple(sorted({node_for_test_path(test) for test in tests}))
-        if self.reaches_conftest(module) or len(nodes) > 1:
+        conftest_directories = tuple(
+            sorted(
+                {
+                    conftest_directory(conftest)
+                    for conftest in self.reaching_conftests(module)
+                }
+            )
+        )
+        if conftest_directories or len(nodes) > 1:
             kind = InfrastructureReach.SHARED
         elif tests:
             kind = InfrastructureReach.NODE_LOCAL
         else:
             kind = InfrastructureReach.UNREACHED
-        return ReachReport(path=path, kind=kind, tests=tests, nodes=nodes)
+        return ReachReport(
+            path=path,
+            kind=kind,
+            tests=tests,
+            nodes=nodes,
+            conftest_directories=conftest_directories,
+        )
 
 
-def module_name_for_path(path: str, *, package: str) -> str | None:
-    """Return the dotted module name for a Python path under ``package``."""
+def conftest_directory(path: str) -> str:
+    """Return the directory a ``conftest.py`` path governs, ``""`` for the root."""
 
-    if path != package and not path.startswith(f"{package}/"):
+    return path.rsplit("/", 1)[0] if "/" in path else REPOSITORY_ROOT_DIRECTORY
+
+
+def first_party_package(path: str, *, packages: Sequence[str]) -> str | None:
+    """Return the first-party package a repository-relative path lies in, or None."""
+
+    for package in packages:
+        if path == package or path.startswith(f"{package}/"):
+            return package
+    return None
+
+
+def module_name_for_path(path: str, *, packages: Sequence[str]) -> str | None:
+    """Return the dotted module name for a Python path under one of ``packages``."""
+
+    if first_party_package(path, packages=packages) is None:
         return None
     if not path.endswith(PYTHON_SUFFIX):
         return None
@@ -152,116 +208,130 @@ def import_dependencies(
     source: str,
     *,
     importing_package: str | None,
-    package: str,
+    packages: Sequence[str],
     modules: Collection[str],
 ) -> frozenset[str]:
-    """Return the test-infrastructure modules ``source`` imports.
+    """Return the first-party modules ``source`` imports.
 
     Every import records the named module and every package on its dotted
-    path inside ``package``. A ``from`` import also records the imported name
-    as a submodule when ``modules`` contains it. Relative imports resolve
-    against ``importing_package``; a source outside the package passes
-    ``None`` and its relative imports record nothing.
+    path inside one of ``packages``. A ``from`` import also records the
+    imported name as a submodule when ``modules`` contains it. Relative
+    imports resolve against ``importing_package``; a source outside the
+    packages passes ``None`` and its relative imports record nothing.
     """
 
     dependencies: set[str] = set()
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                dependencies.update(_within_package(alias.name, package=package))
+                dependencies.update(_within_packages(alias.name, packages=packages))
         elif isinstance(node, ast.ImportFrom):
             base = _resolve_import_from_base(node, importing_package=importing_package)
             if base is None:
                 continue
-            dependencies.update(_within_package(base, package=package))
+            dependencies.update(_within_packages(base, packages=packages))
             for alias in node.names:
                 candidate = f"{base}.{alias.name}"
                 if candidate in modules:
-                    dependencies.update(_within_package(candidate, package=package))
+                    dependencies.update(_within_packages(candidate, packages=packages))
     return frozenset(dependencies)
 
 
 def build_infrastructure_index(
     *,
-    package: str,
+    packages: Sequence[str] = FIRST_PARTY_PACKAGES,
     module_sources: Mapping[str, str],
     test_sources: Mapping[str, str],
-    conftest_sources: Iterable[str] = (),
+    conftest_sources: Mapping[str, str] | None = None,
 ) -> InfrastructureIndex:
     """Build the index from source text already in hand.
 
-    ``module_sources`` maps each test-infrastructure module name to its source,
+    ``module_sources`` maps each first-party module name to its source,
     ``test_sources`` maps each executed test path to its source, and
-    ``conftest_sources`` holds every ``conftest.py`` source. The function
-    parses the text and reads nothing else.
+    ``conftest_sources`` maps each ``conftest.py`` path to its source. The
+    function parses the text and reads nothing else.
     """
 
+    package_names = tuple(packages)
     modules = frozenset(module_sources)
     module_dependencies = {
         module: import_dependencies(
             source,
             importing_package=importing_package_for_module(module, modules=modules),
-            package=package,
+            packages=package_names,
             modules=modules,
         )
         for module, source in module_sources.items()
     }
     test_dependencies = {
         path: import_dependencies(
-            source, importing_package=None, package=package, modules=modules
+            source, importing_package=None, packages=package_names, modules=modules
         )
         for path, source in test_sources.items()
     }
-    conftest_dependencies: set[str] = set()
-    for source in conftest_sources:
-        conftest_dependencies.update(
-            import_dependencies(
-                source, importing_package=None, package=package, modules=modules
-            )
+    conftest_dependencies = {
+        path: import_dependencies(
+            source, importing_package=None, packages=package_names, modules=modules
         )
+        for path, source in (conftest_sources or {}).items()
+    }
     return InfrastructureIndex(
-        package=package,
+        packages=package_names,
         modules=modules,
         module_dependencies=module_dependencies,
         test_dependencies=test_dependencies,
-        conftest_dependencies=frozenset(conftest_dependencies),
+        conftest_dependencies=conftest_dependencies,
     )
 
 
-def index_test_infrastructure(
+def index_first_party(
     repo: Path,
     *,
-    package: str = TEST_INFRASTRUCTURE_PACKAGE,
+    packages: Sequence[str] = FIRST_PARTY_PACKAGES,
 ) -> InfrastructureIndex:
     """Build the index from the repository's source text without importing it."""
 
+    package_names = tuple(packages)
     return build_infrastructure_index(
-        package=package,
+        packages=package_names,
         module_sources={
-            _module_name(path.relative_to(repo).as_posix(), package=package): (
+            _module_name(path.relative_to(repo).as_posix(), packages=package_names): (
                 path.read_text(encoding="utf-8")
             )
+            for package in package_names
             for path in _python_files(repo / package)
         },
         test_sources={
             path.relative_to(repo).as_posix(): path.read_text(encoding="utf-8")
             for path in _executed_test_files(repo / PRODUCT_TREE_ROOT)
         },
-        conftest_sources=tuple(
-            path.read_text(encoding="utf-8") for path in _conftest_files(repo)
-        ),
+        conftest_sources={
+            path.relative_to(repo).as_posix(): path.read_text(encoding="utf-8")
+            for path in _conftest_files(repo)
+        },
     )
 
 
-def _module_name(path: str, *, package: str) -> str:
-    module = module_name_for_path(path, package=package)
+def executed_test_paths(repo: Path) -> tuple[str, ...]:
+    """Return the repository-relative path of every executed test under `spx/`."""
+
+    return tuple(
+        path.relative_to(repo).as_posix()
+        for path in _executed_test_files(repo / PRODUCT_TREE_ROOT)
+    )
+
+
+def _module_name(path: str, *, packages: Sequence[str]) -> str:
+    module = module_name_for_path(path, packages=packages)
     if module is None:
-        raise ValueError(f"{path} is not a Python module under {package}")
+        raise ValueError(f"{path} is not a Python module under {', '.join(packages)}")
     return module
 
 
-def _within_package(module: str, *, package: str) -> tuple[str, ...]:
-    if module != package and not module.startswith(f"{package}."):
+def _within_packages(module: str, *, packages: Sequence[str]) -> tuple[str, ...]:
+    if not any(
+        module == package or module.startswith(f"{package}.") for package in packages
+    ):
         return ()
     parts = module.split(".")
     return tuple(".".join(parts[: index + 1]) for index in range(len(parts)))
