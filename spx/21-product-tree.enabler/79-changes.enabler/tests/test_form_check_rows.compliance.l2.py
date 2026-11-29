@@ -404,9 +404,7 @@ def node_rules(
 def test_merged_leaf_reads_its_edit_lines_at_the_sliced_base(
     tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    draft, extra = merged_row_edit(
-        tmp_path, f"spec: change reading\n\nRefs: {ISSUE}"
-    )
+    draft, extra = merged_row_edit(tmp_path, f"spec: change reading\n\nRefs: {ISSUE}")
     assert node_rules(tmp_path, capsys, draft, extra) == []
 
 
@@ -542,7 +540,9 @@ def id_rules(
     repo = tmp_path / "repo"
     base = commit_base(repo, {**BASE_FILES, f"{BARE_NODE}/bare.spec.md": BARE_SPEC})
     draft = write_draft(tmp_path, base, INTENT, heading, id_payload(value))
-    return [f["rule"] for f in findings(repo, draft, capsys) if f["location"] == heading]
+    return [
+        f["rule"] for f in findings(repo, draft, capsys) if f["location"] == heading
+    ]
 
 
 def test_first_id_passes_for_a_node_whose_base_spec_holds_none(
