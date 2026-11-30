@@ -77,6 +77,7 @@ Every other skill is incompatible with methodology 4.0 unless your Product's par
 The Outcome Engineering plugin marketplace for Claude Code and Codex: the Product Tree methodology shipped as plugins, and this Product's own toolchain that builds and tests them.
 
 - Product Tree: migrating from 3.2.
+- Methodology 4.0 comes first. Of the 119 skills `src/plugins/` ships, sessions use only the 12 product-tree skills `## Skills` names, because the rest do not follow methodology 4.0. Moving the plugins to 4.0, through outcomeeng/changes#1235 to #1239 under #441, comes before all other plugins work. Nothing the skills need waits on spx. A skill that follows 4.0 carries the rules its move needs, so no session reads a methodology part to run it.
 - No Node is Passing. The repository commits no `spx.status.json`, so `spx spec status` reads every Node as declared or specified. A sealed `spx verification run` records an Audit or Review verdict and makes no Node Passing.
 - Changes live in outcomeeng/changes with Product `plugins`. `spx/local/changes.md` admits no repository-root heading, so a Declarations subsection names a path under `spx/`.
 
