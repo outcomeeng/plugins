@@ -39,9 +39,9 @@ Disambiguation: a token containing `...` is always a range; a bare `#<digits>` i
 
 1. **Parse the input.** Run `git rev-parse --show-toplevel` once, for every form, the empty one included; its output is the checkout root. Identify the form and resolve `(from_ref, to_ref, branch_name)` using the table above. For PR forms, run `gh pr view <n> --json baseRefName,headRefName` once and read both fields plus the PR number, then run `git fetch origin pull/<n>/head` so `FETCH_HEAD` resolves to the reviewed PR head without requiring an `origin/<headRefName>` remote-tracking branch, and run `git rev-parse FETCH_HEAD` right after that fetch, before any other fetch, to pin the PR head as a full commit id; that id is `to_ref`, never the name `FETCH_HEAD`, which a later fetch moves. For ranges, split on the first `...`, verify each token with `git rev-parse --verify <token>`, and run `git rev-parse --abbrev-ref HEAD` once; its output is the `branch_name`, and the token after `...` is never the `branch_name`. When that output is `HEAD` (a detached checkout), report that a range review needs a checked-out branch and stop without invoking the skill. For branch tokens, verify with `git rev-parse --verify <token>`. When `gh pr view` returns no PR, the fetch of `pull/<n>/head` fails, or any token fails verification, report the failure and stop without invoking the skill.
 
-2. **State the resolved assignments for non-empty inputs.** Compose the assignments `SPX_VERIFY_BASE_REF=<from_ref>`, `SPX_VERIFY_HEAD_REF=<to_ref>`, and `SPX_VERIFY_BRANCH=<branch_name>`; a `from...to` range carries the checked-out branch as `SPX_VERIFY_BRANCH`, never a token after `...`. For PR inputs, add `SPX_VERIFY_TARGET_KIND=pull-request` and `SPX_VERIFY_PULL_REQUEST_NUMBER=<n>` so the review journal terminal event records PR identity. Export nothing: a shell export does not survive into the skill's later Bash call. For empty input, state no assignments — the skill auto-resolves both refs and records a branch-target run.
+2. **State the resolved assignments for non-empty inputs.** Compose the assignments `SPX_VERIFY_BASE_REF=<from_ref>`, `SPX_VERIFY_HEAD_REF=<to_ref>`, and `SPX_VERIFY_BRANCH=<branch_name>`; a `from...to` range carries the checked-out branch as `SPX_VERIFY_BRANCH`, never a token after `...`. For PR inputs, add `SPX_VERIFY_TARGET_KIND=pull-request` and `SPX_VERIFY_PULL_REQUEST_NUMBER=<n>` so the review run's state records PR identity. Export nothing: a shell export does not survive into the skill's later Bash call. For empty input, state no assignments — the skill auto-resolves both refs and records a branch-target run.
 
-3. **Invoke `product-tree:review-changes`.** Hand the skill the checkout root from step 1, unchanged, as the root it passes to `start` as `--checkout`, and the assignments from step 2 as its input, each as a literal `VAR=value`, to prefix on the one `start` command line of its runner invocation. The skill owns diff computation, review execution, journaling, and run sealing. Report only the observable output returned by the skill.
+3. **Invoke `product-tree:review-changes`.** Hand the skill the checkout root from step 1, unchanged, as the root it passes to `start` as `--checkout`, and the assignments from step 2 as its input, each as a literal `VAR=value`, to prefix on the one `start` command line of its runner invocation. The skill owns diff computation, review execution, run recording, and run sealing. Report only the observable output returned by the skill.
 
 </workflow>
 
@@ -56,9 +56,9 @@ Disambiguation: a token containing `...` is always a range; a bare `#<digits>` i
 
 The skill reports:
 
-The raw `spx journal --type review` run token.
+The raw run token of a sealed `spx verification run` of type `review`.
 
-The sealed review journal prefix is the durable run state.
+The sealed verification run is the durable run state; a caller renders it through `spx verification run render`.
 
 </output_format>
 

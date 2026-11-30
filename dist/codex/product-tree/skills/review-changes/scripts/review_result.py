@@ -11,10 +11,8 @@ review-changes skill produces. Declares:
 - ``ReviewResultValidationError`` — raised on every schema violation.
 - ``parse_json``, ``parse_finding_json``, ``to_json_dict``,
   ``from_json_dict`` — the parser entry points. ``parse_finding_json``
-  validates one streamed finding (legacy compatibility path for
-  ``journal_emit.py finding-reported``); ``parse_json``
-  validates a whole document. Both surface malformed input as exceptions
-  before any journal append.
+  validates one finding document; ``parse_json``
+  validates a whole document. Both surface malformed input as exceptions.
 
 Stdlib-only. Mirrors the marketplace's verdict-toolchain precedent.
 
@@ -148,9 +146,8 @@ class Concern(StrEnum):
 class ReviewResultValidationError(ValueError):
     """Raised when a review-result document does not conform to the schema.
 
-    Raised by the legacy ``journal_emit.py finding-reported`` path; the error message is used verbatim to correlate
-    the failure with the finding they just emitted and re-emit before that
-    finding's journal append.
+    The error message names the offending key or value verbatim, so a caller
+    can correlate the failure with the finding it parsed.
     """
 
 
@@ -324,9 +321,7 @@ def parse_json(text: str) -> ReviewResult:
 def parse_finding_json(text: str) -> Finding:
     """Parse and validate one finding JSON object into a :class:`Finding`.
 
-    The streaming review appends a ``finding-reported`` event the instant it
-    raises each finding, so it emits one finding JSON document at a time.
-    This remains available for the legacy ``journal_emit.py finding-reported`` path before the event is appended — the same enum, required-key, and
+    It applies the same enum, required-key, and
     ``rule``-citation checks ``parse_json`` applies to a whole document,
     scoped to one finding. Every violation raises
     :class:`ReviewResultValidationError`, so a malformed finding is surfaced

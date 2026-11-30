@@ -1104,7 +1104,18 @@ def _finish(args: argparse.Namespace) -> int:
         reconciled = _run_spx(RUN_RECONCILE, *_selectors(state))
         reconciliation = _report(reconciled)
         if reconciliation.get(REPORT_RECONCILED) is not True:
-            unaccounted = reconciliation.get(REPORT_UNACCOUNTED) or []
+            # A rename's former path is accounted for by the scope unit of its
+            # new path, so the message names the path the reviewer records.
+            renamed_from = {
+                former: renamed
+                for renamed, former in _former_paths(state, path=args.state).items()
+            }
+            reported = reconciliation.get(REPORT_UNACCOUNTED) or []
+            unaccounted = [
+                path
+                for path in reported
+                if renamed_from.get(str(path)) not in reported
+            ]
             unexpected = reconciliation.get(REPORT_UNEXPECTED) or []
             drifted = reconciliation.get(REPORT_DRIFTED) or []
             parts = []
