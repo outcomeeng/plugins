@@ -25,12 +25,15 @@ from outcomeeng_testing.harnesses.reviewing_changes_audit import (
     DIRECT_WRITE_FIXTURE,
     OUTCOMEENG_IMPORT_FIXTURE,
     RUNTIME_UV_FIXTURE,
+    SPX_JOURNAL_FIXTURE,
     THIRD_PARTY_IMPORT_FIXTURE,
     direct_write_violations,
     non_stdlib_imports,
     outcomeeng_imports,
+    retired_review_journal_scripts_present,
     runtime_uv_references,
     script_files,
+    spx_journal_invocations,
 )
 
 SHIPPED_SCRIPTS = script_files()
@@ -80,3 +83,19 @@ class TestScriptsAreStdlibOnly:
 
     def test_runtime_uv_fixture_is_detected(self) -> None:
         assert runtime_uv_references(RUNTIME_UV_FIXTURE) != []
+
+
+class TestRetiredReviewJournal:
+    """``retired-review-journal``: the review journal's scripts and calls are gone."""
+
+    def test_the_generated_tree_ships_no_retired_review_journal_script(self) -> None:
+        assert retired_review_journal_scripts_present() == []
+
+    @pytest.mark.parametrize("script_path", SHIPPED_SCRIPTS, ids=lambda p: p.name)
+    def test_no_review_changes_script_runs_spx_journal(
+        self, script_path: pathlib.Path
+    ) -> None:
+        assert spx_journal_invocations(script_path) == []
+
+    def test_spx_journal_fixture_is_detected(self) -> None:
+        assert len(spx_journal_invocations(SPX_JOURNAL_FIXTURE)) == 2

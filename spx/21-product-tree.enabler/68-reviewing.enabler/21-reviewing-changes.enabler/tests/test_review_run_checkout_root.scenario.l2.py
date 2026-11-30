@@ -1,8 +1,8 @@
 """Scenario evidence for the checkout a review run reads.
 
 ``l2``: the shipped runner runs as a subprocess against synthetic git
-repositories under ``tmp_path``, with the journal routed at the fake ``spx``
-the harness writes, which records the working directory of each command.
+repositories under ``tmp_path``, with ``spx`` reached through the recording
+shim the harness writes, which records the working directory of each command.
 """
 
 from __future__ import annotations
@@ -19,9 +19,11 @@ from outcomeeng_testing.harnesses.reviewing_changes import (
     init_work_branch_repo,
     load_review_run_module,
     make_finding_dict,
-    read_fake_journal,
+    read_recorded_spx,
+    review_run_report,
     run_git,
     run_script,
+    run_terminal_status,
     runner_env,
 )
 
@@ -60,6 +62,15 @@ def _verb(
     assert result.returncode == 0, result.stderr
 
 
+def _review_runs(repo: pathlib.Path) -> list[pathlib.Path]:
+    """The review run journals the run store inside ``repo`` holds."""
+    return [
+        path
+        for path in repo.glob(".spx/**/review/runs/run-*.jsonl")
+        if ".seq-" not in path.name
+    ]
+
+
 def _commit(repo: pathlib.Path, ref: str) -> str:
     return run_git("rev-parse", ref, cwd=repo).stdout.strip()
 
@@ -77,7 +88,7 @@ def test_a_run_reads_the_checkout_it_names_from_any_working_directory(
     init_work_branch_repo(decoy, DECOY_EDIT)
     outside = tmp_path / "outside"
     outside.mkdir()
-    env, journal_path = runner_env(outside, target, BASE_BRANCH)
+    env, record_path = runner_env(outside, target, BASE_BRANCH)
 
     state_path, state, diff = _start(env, target, elsewhere)
     _verb(env, decoy, "append-scope", "--state", state_path, CHANGED_FILE)
@@ -89,12 +100,17 @@ def test_a_run_reads_the_checkout_it_names_from_any_working_directory(
         state_path,
         stdin=json.dumps(make_finding_dict(file=CHANGED_FILE, line=1)),
     )
-    _verb(env, decoy, "finish", "--state", state_path)
-    journal = read_fake_journal(journal_path)
+    finished = run_script(
+        REVIEW_RUN_SCRIPT, "finish", "--state", state_path, env=env, cwd=decoy
+    )
+    assert finished.returncode == 0, finished.stderr
+    recorded = read_recorded_spx(record_path)
+    report = review_run_report(record_path, finished.stdout.strip())
+    target_runs = _review_runs(target)
 
     inside = tmp_path / "inside"
     inside.mkdir()
-    inside_env, _inside_journal = runner_env(inside, target, BASE_BRANCH)
+    inside_env, _inside_record = runner_env(inside, target, BASE_BRANCH)
     inside_state_path, inside_state, _inside_diff = _start(inside_env, target, target)
     _verb(
         inside_env, target, "append-scope", "--state", inside_state_path, CHANGED_FILE
@@ -120,7 +136,10 @@ def test_a_run_reads_the_checkout_it_names_from_any_working_directory(
         scope[review_run.CHANGED_FILES_KEY]
         == inside_scope[review_run.CHANGED_FILES_KEY]
     )
-    assert journal.commands.count("open") == 1
-    assert journal.sealed
-    assert {os.path.realpath(cwd) for cwd in journal.cwds} == {os.path.realpath(target)}
-    assert not (decoy / ".spx").exists()
+    assert recorded.verbs().count("start") == 1
+    assert run_terminal_status(report) is not None
+    assert len(target_runs) == 1
+    assert {os.path.realpath(cwd) for cwd in recorded.cwds()} == {
+        os.path.realpath(target)
+    }
+    assert _review_runs(decoy) == []

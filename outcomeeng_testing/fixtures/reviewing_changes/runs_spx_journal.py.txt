@@ -1,0 +1,17 @@
+"""A violating runner fixture: it records a review through the retired journal."""
+
+import subprocess
+
+
+def open_review_journal() -> str:
+    opened = subprocess.run(
+        ["spx", "journal", "open", "--type", "review"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return opened.stdout
+
+
+def seal_review_journal(token: str) -> None:
+    subprocess.run(f"spx journal seal --type review --run {token}", shell=True, check=True)

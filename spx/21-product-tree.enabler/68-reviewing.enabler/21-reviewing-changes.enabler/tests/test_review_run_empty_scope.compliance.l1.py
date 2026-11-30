@@ -1,8 +1,8 @@
 """Compliance evidence for ``review_run.py start`` on a scope with no changed path.
 
 ``l1``: the shipped runner runs as a subprocess against a synthetic repository
-whose origin is a real bare repository beside it, with the journal routed at the
-fake ``spx`` the harness writes.
+whose origin is a real bare repository beside it, with ``spx``
+reached through the recording shim the harness writes.
 """
 
 from __future__ import annotations
@@ -21,13 +21,13 @@ from outcomeeng_testing.harnesses.reviewing_changes import (
 )
 
 
-def test_a_scope_with_no_changed_path_opens_no_journal_and_names_both_commits(
+def test_a_scope_with_no_changed_path_starts_no_run_and_names_both_commits(
     tmp_path: pathlib.Path,
 ) -> None:
-    """The runner stops before opening a journal and names the commit ids.
+    """The runner stops before starting a verification run and names the commit ids.
 
-    A runner that opens the journal for an empty scope seals a verdict over an
-    empty diff and leaves a journal file; one that exits zero or prints run
+    A runner that starts a run for an empty scope seals a verdict over an
+    empty diff and leaves a run record; one that exits zero or prints run
     state fails the exit and stdout checks; one that omits either commit id
     fails the diagnostic check.
     """
@@ -35,7 +35,7 @@ def test_a_scope_with_no_changed_path_opens_no_journal_and_names_both_commits(
         base_ref = CHANGESET_SCOPE.remote_tracking_ref(empty.base_ref)
         base_commit = git_commit_oid(empty.repo, base_ref)
         head_commit = git_commit_oid(empty.repo, CHANGESET_SCOPE.HEAD_REF)
-        env, journal_path = runner_env(tmp_path, empty.repo, base_ref)
+        env, record_path = runner_env(tmp_path, empty.repo, base_ref)
 
         started = run_script(
             REVIEW_RUN_SCRIPT,
@@ -53,4 +53,4 @@ def test_a_scope_with_no_changed_path_opens_no_journal_and_names_both_commits(
         assert base_commit in started.stderr
         assert head_commit in started.stderr
         assert "Traceback (most recent call last):" not in started.stderr
-        assert not journal_path.exists()
+        assert not record_path.exists()

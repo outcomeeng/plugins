@@ -83,8 +83,48 @@ WRITE_MODE_RE = re.compile(r"[wax+]")
 # and import one another by bare name; they are neither third-party nor
 # ``outcomeeng_*`` imports.
 LOCAL_REVIEWING_CHANGES_MODULES = frozenset(
-    {"review_result", "compute_diff", "journal_emit", "review_run"}
+    {"review_result", "compute_diff", "review_run"}
 )
+
+SPX_JOURNAL_FIXTURE = VIOLATING_FIXTURES_DIR / "runs_spx_journal.py.txt"
+# The scripts the retired review journal shipped, each by the skill directory
+# that held it in the generated tree.
+RETIRED_REVIEW_JOURNAL_SCRIPTS = (
+    SCRIPTS_DIR / "journal_emit.py",
+    SCRIPTS_DIR.parents[1] / "project-run-journal" / SCRIPTS_DIR.name / "render_review_run.py",
+)
+
+
+def retired_review_journal_scripts_present() -> list[pathlib.Path]:
+    """Return each retired review-journal script the generated tree still ships."""
+    return [path for path in RETIRED_REVIEW_JOURNAL_SCRIPTS if path.exists()]
+
+
+def spx_journal_invocations(script_path: pathlib.Path) -> list[str]:
+    """Return each place ``script_path`` runs ``spx journal``.
+
+    An argument list whose first two string elements are ``spx`` and
+    ``journal``, and a string that holds the command ``spx journal``, each
+    count, by line number.
+    """
+    tree = ast.parse(script_path.read_text(encoding="utf-8"))
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.List, ast.Tuple)):
+            words = [
+                element.value
+                for element in node.elts[:2]
+                if isinstance(element, ast.Constant) and isinstance(element.value, str)
+            ]
+            if words == ["spx", "journal"]:
+                found.append(f"argument list at line {node.lineno}")
+        elif (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and re.search(r"(^|\s)spx journal\s", node.value)
+        ):
+            found.append(f"command string at line {node.lineno}")
+    return found
 
 
 def script_files() -> list[pathlib.Path]:

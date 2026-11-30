@@ -1,8 +1,8 @@
 """Compliance evidence for ``review_run.py start``'s resolution boundary.
 
 ``l1``: the shipped runner runs as a subprocess against a synthetic
-repository whose origin is a real bare repository beside it, with the
-journal routed at the fake ``spx`` the harness writes.
+repository whose origin is a real bare repository beside it, with ``spx``
+reached through the recording shim the harness writes.
 """
 
 from __future__ import annotations
@@ -24,18 +24,18 @@ from outcomeeng_testing.harnesses.reviewing_changes import (
 )
 
 
-def test_a_head_behind_the_fetched_base_is_refused_before_any_journal_opens(
+def test_a_head_behind_the_fetched_base_is_refused_before_any_run_starts(
     tmp_path: pathlib.Path,
 ) -> None:
     """The runner relays the shared refusal and opens no run.
 
     Removing the relay makes the shared resolver's error escape as a
     traceback with a different exit code, and the check moving after the
-    journal open leaves a run recorded for a tree that cannot merge.
+    run start leaves a run recorded for a tree that cannot merge.
     """
     with base_advanced_after_branch_repo() as advanced:
         tip = remote_base_oid(advanced.repo, advanced.base_ref)
-        env, journal_path = runner_env(
+        env, record_path = runner_env(
             tmp_path,
             advanced.repo,
             CHANGESET_SCOPE.remote_tracking_ref(advanced.base_ref),
@@ -57,7 +57,7 @@ def test_a_head_behind_the_fetched_base_is_refused_before_any_journal_opens(
             CHANGESET_SCOPE.STALE_BASE_STATUS
         )
         assert diagnostic[CHANGESET_SCOPE.StaleBaseField.TIP] == tip
-        assert not journal_path.exists()
+        assert not record_path.exists()
 
 
 def test_an_unfetchable_base_is_reported_as_a_diagnostic_line(
@@ -70,7 +70,7 @@ def test_an_unfetchable_base_is_reported_as_a_diagnostic_line(
     """
     with base_advanced_after_branch_repo() as advanced:
         absent = sever_origin_remote(advanced.repo)
-        env, journal_path = runner_env(
+        env, record_path = runner_env(
             tmp_path,
             advanced.repo,
             CHANGESET_SCOPE.remote_tracking_ref(advanced.base_ref),
@@ -90,7 +90,7 @@ def test_an_unfetchable_base_is_reported_as_a_diagnostic_line(
         assert len(started.stderr.strip().splitlines()) == 1
         assert absent in started.stderr
         assert "Traceback (most recent call last):" not in started.stderr
-        assert not journal_path.exists()
+        assert not record_path.exists()
 
 
 def test_a_symbolic_origin_head_base_is_refused_against_the_remote_tip(
@@ -104,7 +104,7 @@ def test_a_symbolic_origin_head_base_is_refused_against_the_remote_tip(
     """
     with lagging_remote_tracking_repo() as lagging:
         remote_tip = remote_base_oid(lagging.repo, lagging.base_ref)
-        env, journal_path = runner_env(
+        env, record_path = runner_env(
             tmp_path,
             lagging.repo,
             CHANGESET_SCOPE.remote_tracking_ref(CHANGESET_SCOPE.HEAD_REF),
@@ -122,4 +122,4 @@ def test_a_symbolic_origin_head_base_is_refused_against_the_remote_tip(
         assert started.returncode == CHANGESET_SCOPE.EXIT_STALE_BASE
         diagnostic = json.loads(started.stderr.strip().splitlines()[-1])
         assert diagnostic[CHANGESET_SCOPE.StaleBaseField.TIP] == remote_tip
-        assert not journal_path.exists()
+        assert not record_path.exists()

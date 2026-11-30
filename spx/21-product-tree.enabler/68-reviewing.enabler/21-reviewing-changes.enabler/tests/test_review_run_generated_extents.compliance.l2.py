@@ -4,8 +4,7 @@ NEVER: the runner treats a relation's region-bounded output (a ``file`` with ``b
 and ``end`` markers) as a declared generated extent. Each violating case declares a
 region-bounded output beside a whole-file relation, so the whole-file extent proves the
 declaration is read while the region-bounded file must stay ordinary: ``finish`` refuses
-to seal it without a scope-advanced event or an unread mark and accepts it with an unread
-mark. The runner and ``git`` run as real subprocesses over synthetic repositories under
+to seal while it carries no reviewer scope unit and seals once it carries one. The runner and ``git`` run as real subprocesses over synthetic repositories under
 ``tmp_path``, hence ``l2``.
 """
 
@@ -21,15 +20,13 @@ from outcomeeng_testing.generators.reviewing_changes_runs import (
 )
 from outcomeeng_testing.harnesses.reviewing_changes_runs import (
     build_changeset_repo,
-    completed_unread,
     compute_diff,
     finish_changeset_review,
-    jp,
     nodes_mentioning,
     render_generated_sources,
-    run_completed_event,
     run_state_listing,
     start_changeset_review,
+    units_by_recorder,
     without_keys,
 )
 
@@ -61,13 +58,13 @@ def test_region_bounded_output_stays_an_ordinary_changed_file(
     assert case.region_path in unscoped.finished.stderr
     assert case.control_extent not in unscoped.finished.stderr
 
-    marked = finish_changeset_review(
-        start_changeset_review(tmp_path / "unread-run", repo, base_ref),
-        unread=[case.region_path],
+    assert unscoped.status is None
+
+    scoped = finish_changeset_review(
+        start_changeset_review(tmp_path / "scoped-run", repo, base_ref),
+        scope=[case.region_path],
     )
-    assert marked.finished.returncode == 0, marked.finished.stderr
-    completed = run_completed_event(marked.events)
-    assert completed_unread(completed) == [case.region_path]
-    assert completed[jp.EVENT_DATA_FIELD][jp.RUN_STATE_STATUS] == str(
-        jp.JournalRunStatus.FAILED
-    )
+    assert scoped.finished.returncode == 0, scoped.finished.stderr
+    reviewer, _accounting = units_by_recorder(scoped.report)
+    assert [unit["path"] for unit in reviewer] == [case.region_path]
+    assert scoped.status == "approved"

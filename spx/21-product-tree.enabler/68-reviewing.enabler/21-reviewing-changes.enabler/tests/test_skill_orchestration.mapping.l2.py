@@ -1,16 +1,15 @@
-"""Mapping evidence for the review runner's terminal finding counts.
+"""Mapping evidence for the review runner's terminal status and finding fields.
 
-Covers two clauses in ``../reviewing-changes.md``: ``review_run.py append-finding``
-maps a payload's optional ``unit``/``tracked`` onto the finding-reported event
-and ``finish`` counts a tracked ``debt`` finding toward ``debt``; and ``review_run.py finish``
-maps finding severities into terminal review counts on the run-completed
-event — rejecting findings increment ``blocking``, warning findings increment
-``debt``. The domain is every ``Severity`` member the ``review_result`` module
-declares; the expectation is the spec's own relationship — one finding of a
-severity increments exactly the count that carries that severity's name.
+Covers two Mappings in ``../reviewing-changes.md``: ``terminal-status``, under
+which ``review_run.py finish`` maps the dispositions of a reconciled run's
+findings to the terminal status it seals with; and ``unit-and-tracked``, under
+which ``review_run.py append-finding`` carries a finding payload's optional
+``unit`` and ``tracked`` fields onto the finding it records through
+``spx verification run finding add`` and ``finish`` gives a ``tracked`` ``debt``
+finding the terminal status an untracked one gets.
 
-The test is ``l2`` because it drives the runner as a subprocess against a
-synthetic git repository and a fake ``spx`` journal.
+The expected statuses are the spec's table rows; the observed run is read back
+from the ``spx`` build the gate provisions, so the test is ``l2``.
 """
 
 from __future__ import annotations
@@ -20,68 +19,81 @@ import pathlib
 
 import pytest
 
-from outcomeeng_testing.harnesses.journal_projection import (
-    load_journal_projection_module,
-)
 from outcomeeng_testing.harnesses.reviewing_changes import (
+    FINDING_EVENT,
     REVIEW_RUN_SCRIPT,
     init_repo_with_branch,
-    load_review_result_module,
-    load_review_run_module,
     make_finding_dict,
     open_scoped_review_run,
-    read_fake_journal,
+    review_run_report,
+    run_events,
     run_script,
+    run_terminal_status,
     runner_env,
 )
 
-review_result = load_review_result_module()
-review_run = load_review_run_module()
-jp = load_journal_projection_module()
+# The ``terminal-status`` table: each case's finding severities and the
+# terminal status the spec maps them to.
+TERMINAL_STATUS_CASES = {
+    "none": ((), "approved"),
+    "debt-only": (("debt", "debt"), "approved"),
+    "blocking": (("blocking",), "rejected"),
+    "blocking-debt": (("blocking", "debt"), "rejected"),
+}
 
 
-@pytest.mark.parametrize(
-    "severity", list(review_result.Severity), ids=lambda s: s.value
-)
-def test_finish_counts_one_finding_under_the_count_named_by_its_severity(
-    tmp_path: pathlib.Path, severity
-) -> None:
+def _finish_with_findings(
+    tmp_path: pathlib.Path, findings: list[dict]
+) -> tuple[dict, list[dict]]:
+    """Run a review that records ``findings``; return the rendered run and its findings."""
     repo = tmp_path / "repo"
     repo.mkdir()
     base_ref = init_repo_with_branch(repo)
-    env, journal_path = runner_env(tmp_path, repo, base_ref)
-
+    env, record_path = runner_env(tmp_path, repo, base_ref)
     state_path = open_scoped_review_run(env, repo)
-    finding = make_finding_dict(file="README.md", line=2, severity=severity.value)
-    appended = run_script(
-        REVIEW_RUN_SCRIPT,
-        "append-finding",
-        "--state",
-        state_path,
-        stdin=json.dumps(finding),
-        env=env,
-        cwd=repo,
-    )
-    assert appended.returncode == 0, appended.stderr
+    for finding in findings:
+        appended = run_script(
+            REVIEW_RUN_SCRIPT,
+            "append-finding",
+            "--state",
+            state_path,
+            stdin=json.dumps(finding),
+            env=env,
+            cwd=repo,
+        )
+        assert appended.returncode == 0, appended.stderr
     finished = run_script(
         REVIEW_RUN_SCRIPT, "finish", "--state", state_path, env=env, cwd=repo
     )
     assert finished.returncode == 0, finished.stderr
-
-    journal = read_fake_journal(journal_path)
-    counts = journal.events[-1][jp.EVENT_DATA_FIELD][review_run.REVIEW_KEY]
-    expected = {member.value: 0 for member in review_result.Severity}
-    expected[severity.value] = 1
-    assert {name: counts[name] for name in expected} == expected
+    report = review_run_report(record_path, finished.stdout.strip())
+    return report, run_events(report, FINDING_EVENT)
 
 
-# The optional unit/tracked payload fields are a finite state domain: both set
-# (the review kind records the enclosing unit and the ISSUES.md match), unit
-# alone (every blocking finding and every untracked debt finding), or both
-# absent (the prior event shape). The expected event data derives from the
-# payload state: a field present in the payload is carried verbatim onto the
-# finding-reported event, a field absent is omitted. A tracked debt finding
-# counts toward debt exactly as an untracked one does.
+@pytest.mark.parametrize(
+    ("severities", "expected_status"),
+    list(TERMINAL_STATUS_CASES.values()),
+    ids=list(TERMINAL_STATUS_CASES),
+)
+def test_finish_seals_the_status_the_findings_dispositions_map_to(
+    tmp_path: pathlib.Path, severities: tuple[str, ...], expected_status: str
+) -> None:
+    findings = [
+        make_finding_dict(
+            id=f"finding-{index}", file="README.md", line=2, severity=severity
+        )
+        for index, severity in enumerate(severities)
+    ]
+
+    report, recorded = _finish_with_findings(tmp_path, findings)
+
+    assert len(recorded) == len(severities)
+    assert run_terminal_status(report) == expected_status
+
+
+# The ``unit-and-tracked`` table: both fields set, ``unit`` alone, or neither,
+# with ``tracked`` set both ways where it is present. A field the payload holds
+# reaches the recorded finding verbatim; a field it lacks is absent there.
 @pytest.mark.parametrize(
     "optional_fields",
     [
@@ -90,46 +102,21 @@ def test_finish_counts_one_finding_under_the_count_named_by_its_severity(
         {"unit": "Reviewing Changes"},
         {},
     ],
-    ids=["tracked", "untracked", "unit-only", "omitted"],
+    ids=["both-set-tracked", "both-set-untracked", "unit-only", "both-absent"],
 )
-def test_append_finding_maps_unit_and_tracked_onto_event_and_finish_counts_debt(
+def test_append_finding_carries_unit_and_tracked_and_a_tracked_debt_seals_approved(
     tmp_path: pathlib.Path, optional_fields: dict
 ) -> None:
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    base_ref = init_repo_with_branch(repo)
-    env, journal_path = runner_env(tmp_path, repo, base_ref)
-
-    state_path = open_scoped_review_run(env, repo)
     finding = make_finding_dict(
-        file="README.md",
-        line=2,
-        severity=review_result.Severity.DEBT.value,
-        **optional_fields,
+        file="README.md", line=2, severity="debt", **optional_fields
     )
-    appended = run_script(
-        REVIEW_RUN_SCRIPT,
-        "append-finding",
-        "--state",
-        state_path,
-        stdin=json.dumps(finding),
-        env=env,
-        cwd=repo,
-    )
-    assert appended.returncode == 0, appended.stderr
-    finished = run_script(
-        REVIEW_RUN_SCRIPT, "finish", "--state", state_path, env=env, cwd=repo
-    )
-    assert finished.returncode == 0, finished.stderr
 
-    events = read_fake_journal(journal_path).events
-    reported = [e for e in events if e[jp.EVENT_TYPE_FIELD] == jp.FINDING_REPORTED]
-    assert len(reported) == 1
-    data = reported[0][jp.EVENT_DATA_FIELD]
+    report, recorded = _finish_with_findings(tmp_path, [finding])
+
+    assert len(recorded) == 1
+    data = json.loads(recorded[0]["body"])
     for field in ("unit", "tracked"):
         assert (field in data) is (field in optional_fields)
         if field in optional_fields:
             assert data[field] == optional_fields[field]
-    counts = events[-1][jp.EVENT_DATA_FIELD][review_run.REVIEW_KEY]
-    assert counts[review_result.Severity.DEBT.value] == 1
-    assert counts[review_result.Severity.BLOCKING.value] == 0
+    assert run_terminal_status(report) == "approved"

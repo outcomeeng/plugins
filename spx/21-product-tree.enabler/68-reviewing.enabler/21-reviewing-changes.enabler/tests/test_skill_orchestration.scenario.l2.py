@@ -1,8 +1,7 @@
 """End-to-end scenario tests for the review-changes script chain.
 
 Covers the Scenario clauses in ``../reviewing-changes.md`` that govern
-how ``compute_diff.py`` resolves refs and how the end-to-end chain validates
-and renders outputs:
+how ``compute_diff.py`` resolves refs and how the runner records a review:
 
 1. ``SPX_VERIFY_BASE_REF`` env set -> env value is used as ``base_ref``.
 2. No env + ``refs/remotes/origin/HEAD`` resolves -> derived from that symbolic
@@ -10,14 +9,18 @@ and renders outputs:
 3. No source available -> non-zero exit; stderr names the env and git sources.
 4. ``SPX_VERIFY_HEAD_REF`` env set -> env value is used as ``head_ref``.
 5. No ``SPX_VERIFY_HEAD_REF`` env -> ``HEAD`` is used as ``head_ref``.
+6. ``start`` starts a verification run of type ``review`` with changeset scope;
+   ``append-scope`` and ``append-finding`` record a scope unit and a finding;
+   ``finish`` reconciles, seals, and prints only the run token, or refuses to
+   seal while a changed path is unaccounted.
 
-The universal claims over the runner — the severity-to-count mapping on the
-terminal event and the raw-token-only output of ``finish`` — live in the
-sibling mapping and conformance files.
+The universal claims over the runner — the disposition-to-status mapping and the
+raw-token-only output of ``finish`` — live in the sibling mapping and
+conformance files.
 
-The tests are ``l2`` because they spawn ``git`` and multiple Python
-subprocesses against a synthetic git repository seeded under ``tmp_path``;
-they do not depend on remote services or credentials.
+The tests are ``l2`` because they spawn ``git``, Python subprocesses, and the
+``spx`` build the gate provisions against synthetic git repositories seeded
+under ``tmp_path``; they do not depend on remote services or credentials.
 """
 
 from __future__ import annotations
@@ -37,20 +40,18 @@ from outcomeeng_testing.harnesses.changeset_scope import (
 from outcomeeng_testing.generators.reviewing_changes_runs import pure_rename_case
 from outcomeeng_testing.harnesses.reviewing_changes import (
     COMPUTE_DIFF_SCRIPT,
-    FAKE_RUN_TOKEN,
-    JOURNAL_EMIT_SCRIPT,
+    FINDING_EVENT,
     REVIEW_RUN_SCRIPT,
     init_repo_with_branch,
     isolated_git_env,
     make_finding_dict,
-    make_review_result_dict,
-    read_fake_journal,
-    review_run_journal_env_key,
-    review_run_journal_env_keys,
+    read_recorded_spx,
+    review_run_report,
     run_compute_diff_in_process,
+    run_events,
     run_git,
-    run_journal_emit_in_process,
     run_script,
+    run_terminal_status,
     runner_env,
 )
 
@@ -58,161 +59,16 @@ from outcomeeng_testing.harnesses.reviewing_changes_runs import (
     build_changeset_repo,
     compute_diff,
     finish_changeset_review,
-    jp,
     review_run,
-    scope_advanced_units,
     start_changeset_review,
+    units_by_recorder,
 )
 
-NOW = "2026-06-23T00:00:06Z"
-COMPLETED_AT = "2026-06-23T00:00:05Z"
-ENV_BACKEND = review_run_journal_env_key("ENV_BACKEND")
-ENV_BRANCH = review_run_journal_env_key("ENV_BRANCH")
-ENV_TARGET_KIND = review_run_journal_env_key("ENV_TARGET_KIND")
-ENV_PULL_REQUEST_NUMBER = review_run_journal_env_key("ENV_PULL_REQUEST_NUMBER")
+CHANGED_FILE = "README.md"
 
 
-def _stream_review_prefix(
-    env: dict[str, str],
-    metadata_json: str,
-    findings: list[dict[str, object]],
-    *,
-    units: list[str],
-) -> list[dict[str, object]]:
-    """Drive the streaming review chain and return the sealed event prefix.
-
-    Mirrors what the skill appends live: a scope-entered event, a
-    scope-advanced event per examined file, a finding-reported event per
-    finding (each emitted through the per-finding parse gate), and the
-    terminal run-completed event whose status the adapter derives from the
-    streamed prefix.
-    """
-    events: list[dict[str, object]] = []
-    scope_entered = run_journal_emit_in_process(
-        "scope-entered", "--now", NOW, "--metadata", metadata_json, env=env
-    )
-    assert scope_entered.returncode == 0, scope_entered.stderr
-    events.append(json.loads(scope_entered.stdout))
-    for unit in units:
-        advanced = run_journal_emit_in_process(
-            "scope-advanced", "--now", NOW, "--unit", unit, env=env
-        )
-        assert advanced.returncode == 0, advanced.stderr
-        events.append(json.loads(advanced.stdout))
-    for finding in findings:
-        reported = run_journal_emit_in_process(
-            "finding-reported", "--now", NOW, stdin=json.dumps(finding), env=env
-        )
-        assert reported.returncode == 0, reported.stderr
-        events.append(json.loads(reported.stdout))
-    completed = run_journal_emit_in_process(
-        "run-completed",
-        "--now",
-        NOW,
-        "--completed-at",
-        COMPLETED_AT,
-        "--metadata",
-        metadata_json,
-        stdin=json.dumps(events),
-        env=env,
-    )
-    assert completed.returncode == 0, completed.stderr
-    events.append(json.loads(completed.stdout))
-    return events
-
-
-@pytest.mark.skipif(
-    not COMPUTE_DIFF_SCRIPT.exists() or not JOURNAL_EMIT_SCRIPT.exists(),
-    reason=(
-        "Reviewing-changes scripts are not yet present; the orchestration "
-        "test runs once the verification skill scripts are implemented."
-    ),
-)
-class TestSkillOrchestrationChain:
-    """End-to-end streaming chain: diff -> live journal events -> render.
-
-    Audit-parity shape: there is no parallel validation or renderer script. The run
-    streams its events live — scope-entered, a scope-advanced per examined
-    file, a finding-reported per finding (the per-finding parse is the
-    validity gate), and a run-completed sealing the run — and the human
-    surface is rendered only from the sealed event prefix.
-    """
-
-    def test_chain_streams_and_renders_review_run(self, tmp_path: pathlib.Path) -> None:
-        # 1. Real git repo with a base branch and a feature branch.
-        repo = tmp_path / "repo"
-        repo.mkdir()
-        base_ref = init_repo_with_branch(repo)
-
-        # 2. compute_diff.py reads the explicit base ref, runs git diff against
-        #    that base, and emits the diff to stdout.
-        env = isolated_git_env(repo)
-        env[compute_diff.ENV_BASE_REF] = base_ref
-        diff_result = run_compute_diff_in_process(repo=repo, env=env)
-        assert diff_result.returncode == 0, diff_result.stderr
-        # The diff must reference the modified file. A truly empty diff
-        # means compute_diff did not pick up the base ref correctly.
-        assert "README.md" in diff_result.stdout
-
-        # 3. Derive run identity once at the start of the run.
-        metadata_result = run_journal_emit_in_process(
-            "metadata", "--started-at", "2026-06-23T00:00:00Z", repo=repo, env=env
-        )
-        assert metadata_result.returncode == 0, metadata_result.stderr
-
-        # 4. Stream the run: scope-entered, a scope-advanced for the examined
-        #    file, one finding-reported per finding (each through the parse
-        #    gate), and the terminal run-completed. The default fixture carries
-        #    one debt-severity finding under the architecture concern.
-        findings = make_review_result_dict()["findings"]
-        sealed_prefix = _stream_review_prefix(
-            env, metadata_result.stdout, findings, units=["README.md"]
-        )
-
-        # 5. The human surface is rendered only from the sealed event prefix.
-        prefix_render = run_journal_emit_in_process(
-            "render", stdin=json.dumps(sealed_prefix), env=env
-        )
-        assert prefix_render.returncode == 0, prefix_render.stderr
-        prefix_surface = json.loads(prefix_render.stdout)
-        assert prefix_surface["countLine"] == "BLOCKING: 0, DEBT: 1"
-        # The surface shows the run advancing: a progress line for the examined
-        # file precedes the finding line.
-        surface = prefix_surface["surface"]
-        assert "- examined README.md" in surface
-        # The finding event carries the full review finding: severity maps to
-        # the audit-shared `warning`, and the concern and action ride along.
-        assert "- [warning architecture] example.py:10" in surface
-        assert "Required: Rename the symbol to convey its role." in surface
-        # No verdict the reviewer decides; the rollup footer is a computed
-        # status, not a `decision` field.
-        assert "decision" not in surface
-
-    def test_clean_review_streams_a_zero_count(self, tmp_path: pathlib.Path) -> None:
-        # A fully-clean review (no findings) streams scope-entered, the examined
-        # file, and run-completed, and renders a zero count line with no finding
-        # body to act on.
-        repo = tmp_path / "repo"
-        repo.mkdir()
-        base_ref = init_repo_with_branch(repo)
-        env = isolated_git_env(repo)
-        env[compute_diff.ENV_BASE_REF] = base_ref
-
-        metadata_result = run_journal_emit_in_process(
-            "metadata", "--started-at", "2026-06-23T00:00:00Z", repo=repo, env=env
-        )
-        assert metadata_result.returncode == 0, metadata_result.stderr
-        sealed_prefix = _stream_review_prefix(
-            env, metadata_result.stdout, [], units=["README.md"]
-        )
-        prefix_render = run_journal_emit_in_process(
-            "render", stdin=json.dumps(sealed_prefix), env=env
-        )
-        assert prefix_render.returncode == 0, prefix_render.stderr
-        surface = json.loads(prefix_render.stdout)
-        assert surface["countLine"] == "BLOCKING: 0, DEBT: 0"
-        assert surface["blocking"] == "0"
-        assert surface["debt"] == "0"
+def _option(args: list[str], name: str) -> str:
+    return args[args.index(name) + 1]
 
 
 @pytest.mark.skipif(
@@ -220,137 +76,88 @@ class TestSkillOrchestrationChain:
     reason="review_run.py is not yet present.",
 )
 class TestReviewRunnerBoundary:
-    """The public runner seals a journal run and returns only the run token."""
+    """The public runner records a verification run and returns only its token."""
 
-    @pytest.mark.parametrize(
-        "journal_selector",
-        [
-            pytest.param({}, id="default-current-branch"),
-            pytest.param(
-                {ENV_BRANCH: "feature/x"},
-                id="explicit-branch-or-range-head",
-            ),
-            pytest.param(
-                {
-                    ENV_BACKEND: "local",
-                    ENV_BRANCH: "feature/x",
-                },
-                id="backend-override",
-            ),
-            pytest.param(
-                {
-                    ENV_BRANCH: "feature/x",
-                    ENV_TARGET_KIND: "pull-request",
-                    ENV_PULL_REQUEST_NUMBER: "384",
-                },
-                id="pull-request",
-            ),
-        ],
-    )
-    def test_runner_preserves_journal_namespace_across_subcommands(
-        self, tmp_path: pathlib.Path, journal_selector: dict[str, str]
+    def test_start_starts_a_review_run_and_finish_seals_it_with_its_finding(
+        self, tmp_path: pathlib.Path
     ) -> None:
         repo = tmp_path / "repo"
         repo.mkdir()
         base_ref = init_repo_with_branch(repo)
-        env, journal_path = runner_env(tmp_path, repo, base_ref)
-        env.update(journal_selector)
-
-        later_env = env.copy()
-        for key in review_run_journal_env_keys():
-            later_env[key] = "contaminating-later-env"
+        env, record_path = runner_env(tmp_path, repo, base_ref)
 
         started = run_script(
             REVIEW_RUN_SCRIPT, "start", "--checkout", str(repo), env=env, cwd=repo
         )
         assert started.returncode == 0, started.stderr
         start_payload = json.loads(started.stdout)
+        for key in (
+            review_run.START_RUN_TOKEN,
+            review_run.START_STATE_PATH,
+            review_run.START_DIFF_PATH,
+            review_run.START_MANIFEST_PATH,
+        ):
+            assert start_payload[key]
+        assert start_payload[review_run.CHANGED_FILES_KEY] == [CHANGED_FILE]
+        start_args = read_recorded_spx(record_path).calls[0]["args"]
+        base = run_git("rev-parse", base_ref, cwd=repo).stdout.strip()
+        head = run_git("rev-parse", "HEAD", cwd=repo).stdout.strip()
+        assert start_args[:3] == ["verification", "run", "start"]
+        assert _option(start_args, "--verification-type") == "review"
+        assert _option(start_args, "--scope-type") == "changeset"
+        assert _option(start_args, "--scope") == f"{base}..{head}"
+        assert _option(start_args, "--input") == start_payload[review_run.START_DIFF_PATH]
 
+        state_path = start_payload[review_run.START_STATE_PATH]
         scoped = run_script(
-            REVIEW_RUN_SCRIPT,
-            "append-scope",
-            "--state",
-            start_payload[review_run.START_STATE_PATH],
-            "README.md",
-            env=later_env,
-            cwd=repo,
+            REVIEW_RUN_SCRIPT, "append-scope", "--state", state_path, CHANGED_FILE,
+            env=env, cwd=repo,
         )
         assert scoped.returncode == 0, scoped.stderr
-
-        finding = make_finding_dict(file="README.md", line=2)
+        finding = make_finding_dict(file=CHANGED_FILE, line=2)
         appended = run_script(
-            REVIEW_RUN_SCRIPT,
-            "append-finding",
-            "--state",
-            start_payload[review_run.START_STATE_PATH],
-            stdin=json.dumps(finding),
-            env=later_env,
-            cwd=repo,
+            REVIEW_RUN_SCRIPT, "append-finding", "--state", state_path,
+            stdin=json.dumps(finding), env=env, cwd=repo,
         )
         assert appended.returncode == 0, appended.stderr
-
         finished = run_script(
-            REVIEW_RUN_SCRIPT,
-            "finish",
-            "--state",
-            start_payload[review_run.START_STATE_PATH],
-            env=later_env,
-            cwd=repo,
+            REVIEW_RUN_SCRIPT, "finish", "--state", state_path, env=env, cwd=repo
         )
         assert finished.returncode == 0, finished.stderr
 
-        assert finished.stdout == f"{FAKE_RUN_TOKEN}\n"
-        assert (
-            pathlib.Path(start_payload[review_run.START_STATE_PATH]).exists() is False
-        )
+        assert finished.stdout == f"{start_payload[review_run.START_RUN_TOKEN]}\n"
+        assert pathlib.Path(state_path).exists() is False
         assert (
             pathlib.Path(start_payload[review_run.START_DIFF_PATH]).parent.exists()
             is False
         )
-
-        journal = read_fake_journal(journal_path)
-        assert journal.sealed is True
-        assert journal.commands == [
-            review_run.JOURNAL_OPEN,
-            review_run.JOURNAL_APPEND,
-            review_run.JOURNAL_APPEND,
-            review_run.JOURNAL_APPEND,
-            review_run.JOURNAL_READ,
-            review_run.JOURNAL_APPEND,
-            review_run.JOURNAL_SEAL,
+        assert read_recorded_spx(record_path).verbs() == [
+            "start",
+            "scope add",
+            "finding add",
+            "reconcile",
+            "render",
+            "finish",
         ]
-        event_types = [event[jp.EVENT_TYPE_FIELD] for event in journal.events]
-        assert event_types == [
-            jp.SCOPE_ENTERED,
-            jp.SCOPE_ADVANCED,
-            jp.FINDING_REPORTED,
-            jp.RUN_COMPLETED,
+        report = review_run_report(record_path, finished.stdout.strip())
+        reviewer, accounting = units_by_recorder(report)
+        assert [unit[review_run.UNIT_JUDGED_PATHS] for unit in reviewer] == [
+            [CHANGED_FILE]
         ]
-        assert journal.events[2][jp.EVENT_DATA_FIELD]["id"] == finding["id"]
-        expected_namespace = {
-            ENV_BACKEND: journal_selector.get(ENV_BACKEND, ""),
-            ENV_BRANCH: journal_selector.get(ENV_BRANCH, "feature/x"),
-            ENV_TARGET_KIND: journal_selector.get(ENV_TARGET_KIND, "branch"),
-            ENV_PULL_REQUEST_NUMBER: journal_selector.get(ENV_PULL_REQUEST_NUMBER, ""),
-        }
-        assert journal.namespace == expected_namespace
-        terminal_event = journal.events[-1]
-        assert terminal_event[jp.EVENT_DATA_FIELD][jp.RUN_STATE_STATUS] == str(
-            jp.JournalRunStatus.APPROVED
-        )
-        assert terminal_event[jp.EVENT_DATA_FIELD][review_run.REVIEW_KEY] == {
-            review_run.REVIEW_BLOCKING: 0,
-            review_run.REVIEW_DEBT: 1,
-            review_run.REVIEW_OVERALL: str(jp.Outcome.APPROVED),
-        }
+        assert accounting == []
+        recorded = run_events(report, FINDING_EVENT)
+        assert len(recorded) == 1
+        assert recorded[0]["finding"]["disposition"] == "DEBT"
+        assert json.loads(recorded[0]["body"])["id"] == finding["id"]
+        assert run_terminal_status(report) == "approved"
 
-    def test_runner_rejects_finish_before_scope_coverage(
+    def test_runner_refuses_to_seal_before_every_changed_file_has_a_scope_unit(
         self, tmp_path: pathlib.Path
     ) -> None:
         repo = tmp_path / "repo"
         repo.mkdir()
         base_ref = init_repo_with_branch(repo)
-        env, journal_path = runner_env(tmp_path, repo, base_ref)
+        env, record_path = runner_env(tmp_path, repo, base_ref)
 
         started = run_script(
             REVIEW_RUN_SCRIPT, "start", "--checkout", str(repo), env=env, cwd=repo
@@ -367,12 +174,12 @@ class TestReviewRunnerBoundary:
             cwd=repo,
         )
         assert finished.returncode == 1
-        assert "missing scope-advanced events for: README.md" in finished.stderr
+        assert CHANGED_FILE in finished.stderr
+        assert "unaccounted" in finished.stderr
 
-        journal = read_fake_journal(journal_path)
-        event_types = [event[jp.EVENT_TYPE_FIELD] for event in journal.events]
-        assert event_types == [jp.SCOPE_ENTERED]
-        assert journal.sealed is False
+        assert "finish" not in read_recorded_spx(record_path).verbs()
+        report = review_run_report(record_path, start_payload[review_run.START_RUN_TOKEN])
+        assert run_terminal_status(report) is None
         assert (
             pathlib.Path(start_payload[review_run.START_STATE_PATH]).exists() is False
         )
@@ -387,7 +194,7 @@ class TestReviewRunnerBoundary:
         repo = tmp_path / "repo"
         repo.mkdir()
         base_ref = init_repo_with_branch(repo)
-        env, _journal_path = runner_env(tmp_path, repo, base_ref)
+        env, _record_path = runner_env(tmp_path, repo, base_ref)
 
         started = run_script(
             REVIEW_RUN_SCRIPT, "start", "--checkout", str(repo), env=env, cwd=repo
@@ -414,7 +221,7 @@ class TestReviewRunnerBoundary:
             is False
         )
 
-    def test_runner_rejects_finish_naming_only_unexamined_non_rename_files(
+    def test_runner_refusal_names_only_unaccounted_non_rename_files(
         self, tmp_path: pathlib.Path
     ) -> None:
         case = pure_rename_case()
@@ -430,8 +237,9 @@ class TestReviewRunnerBoundary:
         assert case.companion_path in finished.finished.stderr
         assert case.new_path not in finished.finished.stderr
         assert case.old_path not in finished.finished.stderr
-        assert finished.sealed is False
-        assert scope_advanced_units(finished.events) == []
+        assert finished.status is None
+        reviewer, _accounting = units_by_recorder(finished.report)
+        assert reviewer == []
         assert (
             pathlib.Path(started.start_payload[review_run.START_STATE_PATH]).exists()
             is False

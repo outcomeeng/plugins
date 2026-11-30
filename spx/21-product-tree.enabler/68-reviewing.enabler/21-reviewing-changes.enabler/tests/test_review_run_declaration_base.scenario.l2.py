@@ -28,13 +28,12 @@ from outcomeeng_testing.harnesses.reviewing_changes_runs import (
     build_changeset_repo,
     compute_diff,
     finish_changeset_review,
-    jp,
     nodes_mentioning,
     render_generated_sources,
     review_run,
-    run_completed_event,
     run_state_listing,
     start_changeset_review,
+    units_by_recorder,
 )
 
 DECLARATION = str(compute_diff.GENERATED_SOURCES_PATH)
@@ -111,8 +110,5 @@ class TestDeclarationBaseScenarios:
             )
 
             assert examined.finished.returncode == 0, examined.finished.stderr
-            review = run_completed_event(examined.events)[jp.EVENT_DATA_FIELD][
-                review_run.REVIEW_KEY
-            ]
-            assert review[review_run.DECLARATION_CHANGED_KEY] == DECLARATION, case.site
-            assert not review.get(review_run.REVIEW_SKIPPED_GENERATED), case.site
+            _reviewer, accounting = units_by_recorder(examined.report)
+            assert accounting == [], case.site

@@ -1,8 +1,8 @@
 """Compliance evidence for the checkout root ``review_run.py`` receives.
 
 ``l2``: the shipped runner runs as a subprocess against synthetic git
-repositories under ``tmp_path``, with the journal routed at the fake ``spx``
-the harness writes, which records the working directory of each command.
+repositories under ``tmp_path``, with ``spx`` reached through the recording
+shim the harness writes, which records the working directory of each command.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from outcomeeng_testing.harnesses.reviewing_changes import (
     init_work_branch_repo,
     load_review_run_module,
     make_finding_dict,
-    read_fake_journal,
+    read_recorded_spx,
     run_script,
     runner_env,
 )
@@ -29,7 +29,7 @@ CHANGED_FILE = "sample.txt"
 BASE_BRANCH = "main"
 
 
-def test_the_run_state_holds_the_checkout_root_and_every_journal_command_runs_there(
+def test_the_run_state_holds_the_checkout_root_and_every_spx_command_runs_there(
     tmp_path: pathlib.Path,
 ) -> None:
     target = tmp_path / "target"
@@ -40,7 +40,7 @@ def test_the_run_state_holds_the_checkout_root_and_every_journal_command_runs_th
     init_work_branch_repo(decoy, "decoy edit")
     outside = tmp_path / "outside"
     outside.mkdir()
-    env, journal_path = runner_env(outside, target, BASE_BRANCH)
+    env, record_path = runner_env(outside, target, BASE_BRANCH)
 
     started = run_script(
         REVIEW_RUN_SCRIPT, "start", "--checkout", str(target), env=env, cwd=elsewhere
@@ -60,20 +60,20 @@ def test_the_run_state_holds_the_checkout_root_and_every_journal_command_runs_th
     for args, stdin, cwd in verbs:
         result = run_script(REVIEW_RUN_SCRIPT, *args, stdin=stdin, env=env, cwd=cwd)
         assert result.returncode == 0, result.stderr
-    journal = read_fake_journal(journal_path)
+    recorded = read_recorded_spx(record_path)
 
     assert state[review_run.CHECKOUT_ROOT_KEY] == str(target)
-    assert journal.commands == [
-        "open",
-        "append",
-        "append",
-        "append",
-        "read",
-        "append",
-        "seal",
+    assert recorded.verbs() == [
+        "start",
+        "scope add",
+        "finding add",
+        "reconcile",
+        "render",
+        "finish",
     ]
-    assert len(journal.cwds) == len(journal.commands)
-    assert {os.path.realpath(cwd) for cwd in journal.cwds} == {os.path.realpath(target)}
+    assert {os.path.realpath(cwd) for cwd in recorded.cwds()} == {
+        os.path.realpath(target)
+    }
 
 
 def _refusal_cases(tmp_path: pathlib.Path) -> list[tuple[str, tuple[str, ...], str]]:
@@ -105,7 +105,7 @@ def test_start_refuses_a_checkout_that_names_no_repository_checkout(
     target = tmp_path / "target"
     outside = tmp_path / "outside"
     outside.mkdir()
-    env, journal_path = runner_env(outside, target, BASE_BRANCH)
+    env, record_path = runner_env(outside, target, BASE_BRANCH)
     temp_root = tmp_path / "temp-root"
     temp_root.mkdir()
     env["TMPDIR"] = str(temp_root)
@@ -118,4 +118,4 @@ def test_start_refuses_a_checkout_that_names_no_repository_checkout(
     assert value in lines[0], refused.stderr
     assert refused.stdout == ""
     assert list(temp_root.iterdir()) == []
-    assert not journal_path.exists()
+    assert not record_path.exists()

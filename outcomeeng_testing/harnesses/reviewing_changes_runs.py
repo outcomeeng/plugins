@@ -1,9 +1,9 @@
 """Harness for review-run changeset evidence.
 
 Builds synthetic repositories whose branch carries generated extents, region-bounded
-outputs, renames, or large unread sets, drives ``review_run.py`` through
-``start``, ``append-scope``, and ``finish`` against the fake ``spx`` journal that
-``reviewing_changes`` provides, and returns what the runner wrote. The harness extracts
+outputs, or renames, drives ``review_run.py`` through ``start``, ``append-scope``,
+and ``finish`` against the recording ``spx`` that ``reviewing_changes`` provides, and
+returns what the runner recorded, rendered back through ``spx``. The harness extracts
 data; every predicate over it lives in the linked test files.
 
 The runner's field names for extents, renames, and skips are the runner's own, so the
@@ -13,7 +13,6 @@ JSON objects whose serialization carries every given token.
 
 from __future__ import annotations
 
-import enum
 import json
 import pathlib
 import subprocess
@@ -26,21 +25,28 @@ from outcomeeng_testing.generators.reviewing_changes_runs import (
     RegionRelation,
     RenameCase,
 )
-from outcomeeng_testing.harnesses.journal_projection import (
-    load_journal_projection_module,
-)
 from outcomeeng_testing.harnesses.reviewing_changes import (
     REVIEW_RUN_SCRIPT,
     load_compute_diff_module,
     load_review_run_module,
-    read_fake_journal,
+    EVENT_DATA,
+    EVENT_PAYLOAD,
+    EVENT_TYPE,
+    RUN_EVENTS,
+    SCOPE_EVENT,
+    SPX_STORE_IGNORE,
+    read_recorded_spx,
+    review_run_report,
+    run_events,
+    run_terminal_status,
     run_git,
     run_script,
     runner_env,
 )
 
-jp = load_journal_projection_module()
 review_run = load_review_run_module()
+IDEMPOTENCY_KEY = "idempotencyKey"
+ACCOUNTING_KEY_PREFIX = "accounting-"
 compute_diff = load_compute_diff_module()
 # The start payload's keys that name this run's own paths and tokens, which differ between
 # any two runs; the remaining keys carry the run state under comparison.
@@ -129,6 +135,7 @@ def build_changeset_repo(
     if rename is not None:
         _write(repo, rename.old_path, file_content(rename.old_path))
     _write(repo, "seed.txt", file_content("seed.txt"))
+    _write(repo, ".gitignore", SPX_STORE_IGNORE)
     run_git("add", "-A", cwd=repo)
     run_git("commit", "-q", "-m", "base", cwd=repo)
     run_git("switch", "-q", "-c", FEATURE_BRANCH, cwd=repo)
@@ -153,13 +160,6 @@ def edited_declaration(declaration: str) -> str:
     return f"{declaration}\n{EDIT_MARKER_COMMENT}\n"
 
 
-class UnreadChannel(enum.Enum):
-    """How the unread set reaches ``finish``."""
-
-    ARGUMENTS = "arguments"
-    FILE = "file"
-
-
 @dataclass(frozen=True)
 class StartedRun:
     """A started run: the start payload and the manifest and state it wrote."""
@@ -168,19 +168,23 @@ class StartedRun:
     manifest: dict[str, Any]
     run_state: dict[str, Any]
     env: dict[str, str]
-    journal_path: pathlib.Path
+    record_path: pathlib.Path
     repo: pathlib.Path
     scratch: pathlib.Path
 
 
 @dataclass(frozen=True)
 class FinishedRun:
-    """A finished run: the finish result and the journal the fake ``spx`` recorded."""
+    """A finished run: the finish result and the run ``spx`` renders back.
+
+    ``report`` is the rendered run, or None when ``finish`` printed no token;
+    ``status`` is the terminal status it sealed with, or None while it is open.
+    """
 
     started: StartedRun
     finished: subprocess.CompletedProcess[str]
-    events: list[dict[str, Any]]
-    sealed: bool
+    report: dict[str, Any] | None
+    status: str | None
 
 
 def start_changeset_review(
@@ -188,7 +192,7 @@ def start_changeset_review(
 ) -> StartedRun:
     """Run ``review_run.py start`` in ``repo`` under a fresh ``scratch`` directory."""
     scratch.mkdir(parents=True)
-    env, journal_path = runner_env(scratch, repo, base_ref)
+    env, record_path = runner_env(scratch, repo, base_ref)
     started = run_script(
         REVIEW_RUN_SCRIPT, "start", "--checkout", str(repo), env=env, cwd=repo
     )
@@ -201,17 +205,13 @@ def start_changeset_review(
     run_state = json.loads(
         pathlib.Path(payload[review_run.START_STATE_PATH]).read_text("utf-8")
     )
-    return StartedRun(payload, manifest, run_state, env, journal_path, repo, scratch)
+    return StartedRun(payload, manifest, run_state, env, record_path, repo, scratch)
 
 
 def finish_changeset_review(
-    started: StartedRun,
-    *,
-    scope: Sequence[str] = (),
-    unread: Sequence[str] = (),
-    channel: UnreadChannel = UnreadChannel.ARGUMENTS,
+    started: StartedRun, *, scope: Sequence[str] = ()
 ) -> FinishedRun:
-    """Append scope for ``scope``, then run ``finish`` with ``unread`` over ``channel``."""
+    """Record a scope unit for each file in ``scope``, then run ``finish``."""
     state_path = started.start_payload[review_run.START_STATE_PATH]
     for unit in scope:
         scoped = run_script(
@@ -225,32 +225,22 @@ def finish_changeset_review(
         )
         if scoped.returncode != 0:
             raise RuntimeError(f"review_run.py append-scope failed: {scoped.stderr}")
-    unread_args: list[str] = []
-    if channel is UnreadChannel.ARGUMENTS:
-        for path in unread:
-            unread_args.extend(["--unread", path])
-    elif unread:
-        listing = started.scratch / "unread-paths.txt"
-        listing.write_text("".join(f"{path}\n" for path in unread), encoding="utf-8")
-        unread_args.extend(["--unread-file", str(listing)])
     finished = run_script(
         REVIEW_RUN_SCRIPT,
         "finish",
         "--state",
         state_path,
-        *unread_args,
         env=started.env,
         cwd=started.repo,
     )
-    journal = read_fake_journal(started.journal_path)
-    return FinishedRun(started, finished, journal.events, journal.sealed)
+    token = started.start_payload[review_run.START_RUN_TOKEN]
+    report = review_run_report(started.record_path, token)
+    return FinishedRun(started, finished, report, run_terminal_status(report))
 
 
-def events_of_type(
-    events: Iterable[Mapping[str, Any]], event_type: str
-) -> list[Mapping[str, Any]]:
-    """Return the events whose ``type`` is ``event_type``, in order."""
-    return [event for event in events if event.get(jp.EVENT_TYPE_FIELD) == event_type]
+def recorded_verbs(started: StartedRun) -> list[str]:
+    """The ``spx verification run`` verbs the runner issued for ``started``, in order."""
+    return read_recorded_spx(started.record_path).verbs()
 
 
 def without_keys(document: Mapping[str, Any], *keys: str) -> dict[str, Any]:
@@ -263,23 +253,36 @@ def run_state_listing(started: StartedRun) -> dict[str, Any]:
     return without_keys(started.start_payload, *START_PAYLOAD_RUN_KEYS)
 
 
-def run_completed_event(events: Iterable[Mapping[str, Any]]) -> Mapping[str, Any]:
-    """Return the run-completed event of a journal."""
-    return events_of_type(events, jp.RUN_COMPLETED)[-1]
+def scope_units(report: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The scope units a rendered run records, in order."""
+    return run_events(dict(report), SCOPE_EVENT)
 
 
-def completed_unread(completed: Mapping[str, Any]) -> list[str]:
-    """Return the files a run-completed event records as unread."""
-    review = completed[jp.EVENT_DATA_FIELD][review_run.REVIEW_KEY]
-    return list(review.get(review_run.REVIEW_UNREAD, []))
+def judged_paths(report: Mapping[str, Any]) -> set[str]:
+    """Every path a rendered run's scope units judge, files and deletions alike."""
+    return {
+        path
+        for unit in scope_units(report)
+        for key in (review_run.UNIT_JUDGED_PATHS, review_run.UNIT_JUDGED_DELETIONS)
+        for path in unit.get(key, [])
+    }
 
 
-def scope_advanced_units(events: Iterable[Mapping[str, Any]]) -> list[str]:
-    """Return the unit of each scope-advanced event, in order."""
-    return [
-        event[jp.EVENT_DATA_FIELD]["unit"]
-        for event in events_of_type(events, jp.SCOPE_ADVANCED)
-    ]
+def units_by_recorder(report: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The reviewer's scope units and the runner's accounting units, each in order.
+
+    The runner records its accounting unit under an idempotency key that
+    starts with ``accounting-``; every other scope unit is the reviewer's.
+    """
+    reviewer: list[dict[str, Any]] = []
+    accounting: list[dict[str, Any]] = []
+    for event in report[RUN_EVENTS]:
+        if event[EVENT_TYPE] != SCOPE_EVENT:
+            continue
+        key = str(event[EVENT_DATA].get(IDEMPOTENCY_KEY, ""))
+        target = accounting if key.startswith(ACCOUNTING_KEY_PREFIX) else reviewer
+        target.append(event[EVENT_DATA][EVENT_PAYLOAD])
+    return reviewer, accounting
 
 
 def _objects(document: Any) -> Iterable[dict[str, Any]]:

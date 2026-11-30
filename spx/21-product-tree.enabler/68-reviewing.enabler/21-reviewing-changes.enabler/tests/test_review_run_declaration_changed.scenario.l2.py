@@ -6,10 +6,8 @@ changed paths include the generated-source declaration itself:
 1. ``start`` flags every listed relation with the changed declaration as the reason
    and reports the declaration as changed in the run state.
 2. ``finish`` exempts no changed file by declaration: it names the unexamined extents
-   when they lack a scope-advanced event or an unread mark, and when every changed
-   file is examined it carries the declaration's repository-relative path as the
-   changed declaration on the run-completed event and lists no skipped generated
-   file.
+   when they lack a reviewer scope unit, and when every changed file is examined it
+   lists no changed file in the runner's accounting unit by declaration.
 
 The test is ``l2`` because it spawns ``git`` and the runner against synthetic git
 repositories under ``tmp_path``. The runner's field names for extents are its own, so
@@ -28,13 +26,12 @@ from outcomeeng_testing.harnesses.reviewing_changes_runs import (
     compute_diff,
     edited_declaration,
     finish_changeset_review,
-    jp,
     nodes_mentioning,
     render_generated_sources,
     review_run,
-    run_completed_event,
     run_state_listing,
     start_changeset_review,
+    units_by_recorder,
 )
 
 DECLARATION = str(compute_diff.GENERATED_SOURCES_PATH)
@@ -107,11 +104,8 @@ class TestChangedDeclarationScenarios:
         )
 
         assert examined.finished.returncode == 0, examined.finished.stderr
-        review = run_completed_event(examined.events)[jp.EVENT_DATA_FIELD][
-            review_run.REVIEW_KEY
-        ]
-        assert review[review_run.DECLARATION_CHANGED_KEY] == DECLARATION
-        assert not review.get(review_run.REVIEW_SKIPPED_GENERATED)
+        _reviewer, accounting = units_by_recorder(examined.report)
+        assert accounting == []
 
         control_repo = tmp_path / "control-repo"
         control_base = build_changeset_repo(
@@ -125,8 +119,8 @@ class TestChangedDeclarationScenarios:
         control = finish_changeset_review(control_run, scope=case.ordinary)
 
         assert control.finished.returncode == 0, control.finished.stderr
-        control_review = run_completed_event(control.events)[jp.EVENT_DATA_FIELD][
-            review_run.REVIEW_KEY
-        ]
-        assert not control_review.get(review_run.DECLARATION_CHANGED_KEY)
-        assert control_review[review_run.REVIEW_SKIPPED_GENERATED]
+        _control_reviewer, control_accounting = units_by_recorder(control.report)
+        assert len(control_accounting) == 1
+        assert sorted(control_accounting[0][review_run.UNIT_JUDGED_PATHS]) == sorted(
+            extent_paths
+        )

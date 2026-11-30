@@ -137,7 +137,7 @@ The `Concern` enum members map to exactly five wire values.
 | evidence     | `evidence`     |
 | architecture | `architecture` |
 
-### Test.Mapping: terminal-status
+### Test.Mapping: [terminal-status](tests/test_skill_orchestration.mapping.l2.py)
 
 `review_run.py finish` maps the dispositions of the findings a reconciled run holds to the terminal status it seals the run with.
 
@@ -194,7 +194,7 @@ The `Concern` enum members map to exactly five wire values.
 - [stdlib-only](tests/test_reviewing_changes.compliance.l1.py): NEVER: any script under `plugins/product-tree/skills/review-changes/scripts/` imports a third-party package, depends on `uv` at runtime, or imports any `outcomeeng_*` module — stdlib only per the Plugin Portability Constraints in `AGENTS.md`
 - token-only-output: NEVER: the live `review-changes` skill path renders, summarizes, counts, or restates findings for the caller; caller-facing output is the raw run token
 - [checkout-root-state](tests/test_review_run_checkout_root.compliance.l2.py): ALWAYS: `review_run.py start` records the checkout root it receives in the run state, and `start`, `append-scope`, `append-finding` and `finish` run every git and `spx verification run` command with that root as the working directory and read no repository from the working directory of the process
-- retired-review-journal: NEVER: the product-tree plugin ships `journal_emit.py` under the `review-changes` skill or `render_review_run.py` under the `project-run-journal` skill, and no script under `review-changes` runs `spx journal`
+- [retired-review-journal](tests/test_reviewing_changes.compliance.l1.py): NEVER: the product-tree plugin ships `journal_emit.py` under the `review-changes` skill or `render_review_run.py` under the `project-run-journal` skill, and no script under `review-changes` runs `spx journal`
 - [checkout-root-refused](tests/test_review_run_checkout_root.compliance.l2.py): ALWAYS: `review_run.py start` refuses a run whose `--checkout` is absent or names no repository checkout with one stderr diagnostic naming the value and a nonzero exit, and writes no run state
 
 ### Test.Compliance: identity and citations

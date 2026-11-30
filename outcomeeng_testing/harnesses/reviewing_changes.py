@@ -17,8 +17,10 @@ Provides the shared scaffolding consumed by every test file under
   ``${CLAUDE_SKILL_DIR}/references/review-prompt.md`` load expression.
 - ``REVIEW_RUN_SCRIPT``. Tests assert the skill's public command surface is
   the single runner.
-- ``JOURNAL_EMIT_SCRIPT`` and ``load_journal_emit_module``. Legacy tests assert
-  the review-result-to-journal adapter consumes the shared projection.
+- ``runner_env`` and ``read_recorded_spx``. The runner reaches the ``spx``
+  build the gate provisions through a shim that records each invocation's
+  arguments and working directory; ``review_run_report`` renders a run
+  through that build, so a test observes what the run recorded.
 - ``WRAPPER_AGENT_PATH``. Compliance tests check the wrapper agent's
   frontmatter shape when the agent file exists; missing files are
   tolerated (the agent is authored in a separate step).
@@ -55,6 +57,7 @@ from unittest.mock import patch
 from outcomeeng.distribution.contracts import Target
 from outcomeeng.distribution.instruction_block import GENERATOR_PATH
 from outcomeeng.distribution.shipped_scripts import load_shipped_module
+from outcomeeng.validation.spx_version import floor_spx_command
 from outcomeeng_testing.harnesses.agent_tokens import stage_agent_tokens_file
 from outcomeeng_testing.harnesses.dist_tree import DistTreeReader
 
@@ -97,18 +100,24 @@ TOKENS_PROVIDER_SCRIPTS_DIR = (
     SCRIPTS_DIR.parents[1] / GENERATOR_PATH.parents[1].name / SCRIPTS_DIR.name
 )
 COMPUTE_DIFF_SCRIPT = SCRIPTS_DIR / "compute_diff.py"
-JOURNAL_EMIT_SCRIPT = SCRIPTS_DIR / "journal_emit.py"
 REVIEW_RUN_SCRIPT = SCRIPTS_DIR / "review_run.py"
 
-# The fake ``spx`` journal: the token it issues at ``open`` and the keys of the file in
-# which it records what the runner asked of it.
-FAKE_RUN_TOKEN = "run-001"
-FAKE_JOURNAL_COMMANDS = "commands"
-FAKE_JOURNAL_EVENTS = "events"
-FAKE_JOURNAL_SEALED = "sealed"
-FAKE_JOURNAL_NAMESPACE = "namespace"
-FAKE_JOURNAL_RUN_TOKEN = "runToken"
-FAKE_JOURNAL_CWDS = "cwds"
+# The environment variable naming the file the recording ``spx`` shim appends to,
+# and the fields of each record and of a rendered run's events.
+SPX_RECORD_ENV = "SPX_RECORD_PATH"
+RECORD_ARGS = "args"
+RECORD_CWD = "cwd"
+RUN_EVENTS = "events"
+EVENT_TYPE = "type"
+EVENT_DATA = "data"
+EVENT_PAYLOAD = "payload"
+SCOPE_EVENT = "sh.spx.verify.scope"
+FINDING_EVENT = "sh.spx.verify.finding"
+TERMINAL_EVENT = "sh.spx.verify.terminal"
+TERMINAL_STATUS = "terminalStatus"
+# The ignore file every synthetic repository commits, so the run store ``spx``
+# writes inside the checkout never enters a changeset.
+SPX_STORE_IGNORE = ".spx/\n"
 
 WRAPPER_AGENT_PATH = (
     REPO_ROOT / "src" / "plugins" / "product-tree" / "agents" / "changes-reviewer.md"
@@ -236,31 +245,9 @@ def load_compute_diff_module() -> ModuleType:
     return load_shipped_module("compute_diff", COMPUTE_DIFF_SCRIPT)
 
 
-def load_journal_emit_module() -> ModuleType:
-    """Load the review ``journal_emit`` adapter via importlib."""
-    return load_shipped_module("review_changes_journal_emit", JOURNAL_EMIT_SCRIPT)
-
-
 def load_review_run_module() -> ModuleType:
     """Load the review runner module via importlib."""
     return load_shipped_module("review_run", REVIEW_RUN_SCRIPT)
-
-
-def review_run_journal_env_keys() -> tuple[str, ...]:
-    """Return the journal-selector environment keys owned by ``review_run``."""
-
-    module = load_review_run_module()
-    return tuple(cast("tuple[str, ...]", module.JOURNAL_ENV_KEYS))
-
-
-def review_run_journal_env_key(name: str) -> str:
-    """Return one named journal-selector environment key from ``review_run``."""
-
-    module = load_review_run_module()
-    value = getattr(module, name)
-    if not isinstance(value, str):
-        raise RuntimeError(f"review_run.{name} must be a string")
-    return value
 
 
 def _module_main(module: ModuleType) -> Callable[[list[str] | None], int]:
@@ -305,40 +292,6 @@ def run_compute_diff_in_process(
     )
 
 
-def run_journal_emit_in_process(
-    *args: str,
-    stdin: str | None = None,
-    repo: pathlib.Path | None = None,
-    env: dict[str, str] | None = None,
-) -> subprocess.CompletedProcess[str]:
-    """Run ``journal_emit.main`` in-process with CLI-shaped outputs."""
-
-    module = load_journal_emit_module()
-    stdout = io.StringIO()
-    stderr = io.StringIO()
-    input_stream = io.StringIO(stdin or "")
-    old_cwd = pathlib.Path.cwd()
-    argv = [sys.executable, str(JOURNAL_EMIT_SCRIPT), *args]
-    try:
-        if repo is not None:
-            os.chdir(repo)
-        with (
-            patch.object(sys, "stdin", input_stream),
-            patch.dict(os.environ, env or os.environ.copy(), clear=True),
-            redirect_stdout(stdout),
-            redirect_stderr(stderr),
-        ):
-            returncode = _module_main(module)(list(args))
-    finally:
-        os.chdir(old_cwd)
-    return subprocess.CompletedProcess(
-        argv,
-        returncode,
-        stdout=stdout.getvalue(),
-        stderr=stderr.getvalue(),
-    )
-
-
 def run_git(*args: str, cwd: pathlib.Path) -> subprocess.CompletedProcess[str]:
     """Run ``git`` rooted at ``cwd`` with workstation configuration suppressed.
 
@@ -373,7 +326,8 @@ def init_repo_with_branch(repo: pathlib.Path) -> str:
     run_git("init", "-q", "-b", "main", str(repo), cwd=pathlib.Path.cwd())
     run_git("config", "commit.gpgsign", "false", cwd=repo)
     (repo / "README.md").write_text("hello\n", encoding="utf-8")
-    run_git("add", "README.md", cwd=repo)
+    (repo / ".gitignore").write_text(SPX_STORE_IGNORE, encoding="utf-8")
+    run_git("add", ".gitignore", "README.md", cwd=repo)
     run_git("commit", "-q", "-m", "initial", cwd=repo)
     run_git("switch", "-c", "feature/x", cwd=repo)
     (repo / "README.md").write_text("hello\nworld\n", encoding="utf-8")
@@ -391,7 +345,8 @@ def init_work_branch_repo(repo: pathlib.Path, edit: str) -> None:
     run_git("init", "-q", "-b", "main", str(repo), cwd=pathlib.Path.cwd())
     run_git("config", "commit.gpgsign", "false", cwd=repo)
     (repo / "sample.txt").write_text("base\n", encoding="utf-8")
-    run_git("add", "sample.txt", cwd=repo)
+    (repo / ".gitignore").write_text(SPX_STORE_IGNORE, encoding="utf-8")
+    run_git("add", ".gitignore", "sample.txt", cwd=repo)
     run_git("commit", "-q", "-m", "initial", cwd=repo)
     run_git("switch", "-q", "-c", "work", cwd=repo)
     (repo / "sample.txt").write_text(f"{edit}\n", encoding="utf-8")
@@ -412,22 +367,23 @@ def isolated_git_env(cwd: pathlib.Path) -> dict[str, str]:
 def runner_env(
     tmp_path: pathlib.Path, repo: pathlib.Path, base_ref: str
 ) -> tuple[dict[str, str], pathlib.Path]:
-    """Return an environment that routes ``review_run.py`` at a fake ``spx``.
+    """Return an environment that routes ``review_run.py`` at a recording ``spx``.
 
-    Writes the fake ``spx`` under ``tmp_path/bin`` and points it at a fresh
-    journal file; returns the environment and that journal path. The caller
-    owns cleanup through the ``tmp_path`` fixture.
+    Writes under ``tmp_path/bin`` a shim that appends each invocation's
+    arguments and working directory to a fresh record file, then runs the
+    ``spx`` build on the path that meets the repository floor. Returns the
+    environment and that record path. The caller owns cleanup through the
+    ``tmp_path`` fixture.
     """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    journal_path = tmp_path / "journal.json"
-    write_fake_spx(bin_dir, journal_path)
+    record_path = tmp_path / "spx-calls.jsonl"
+    write_recording_spx(bin_dir)
     env = isolated_git_env(repo)
     env[str(load_compute_diff_module().ENV_BASE_REF)] = base_ref
     env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
-    env["SPX_FAKE_JOURNAL_PATH"] = str(journal_path)
-    env["SPX_FAKE_NAMESPACE_KEYS"] = json.dumps(review_run_journal_env_keys())
-    return env, journal_path
+    env[SPX_RECORD_ENV] = str(record_path)
+    return env, record_path
 
 
 def open_scoped_review_run(
@@ -493,7 +449,7 @@ def start_review_run_exporting(
     repo = scratch / "repo"
     repo.mkdir()
     base_ref = init_repo_with_branch(repo)
-    env, _journal_path = runner_env(scratch, repo, base_ref)
+    env, _record_path = runner_env(scratch, repo, base_ref)
     checked_out_branch = run_git(
         "symbolic-ref", "--short", "HEAD", cwd=repo
     ).stdout.strip()
@@ -544,123 +500,126 @@ def run_script(
     )
 
 
-class FakeJournal(NamedTuple):
-    """What the fake ``spx`` recorded: the verbs issued, the events appended, the run."""
+class RecordedSpx(NamedTuple):
+    """What the recording ``spx`` shim saw: each invocation's arguments and directory."""
 
-    commands: list[str]
-    events: list[dict[str, Any]]
-    sealed: bool
-    namespace: dict[str, str] | None
-    run_token: str | None
-    cwds: list[str]
+    calls: list[dict[str, Any]]
 
+    def verbs(self) -> list[str]:
+        """The ``spx verification run`` verb of each call, such as ``scope add``."""
+        return [" ".join(_verb_words(call[RECORD_ARGS])) for call in self.calls]
 
-def read_fake_journal(journal_path: pathlib.Path) -> FakeJournal:
-    """Return the fake ``spx`` journal file as an observation; it judges nothing."""
-    journal = json.loads(journal_path.read_text(encoding="utf-8"))
-    return FakeJournal(
-        commands=list(journal[FAKE_JOURNAL_COMMANDS]),
-        events=list(journal[FAKE_JOURNAL_EVENTS]),
-        sealed=bool(journal[FAKE_JOURNAL_SEALED]),
-        namespace=journal.get(FAKE_JOURNAL_NAMESPACE),
-        run_token=journal.get(FAKE_JOURNAL_RUN_TOKEN),
-        cwds=list(journal.get(FAKE_JOURNAL_CWDS, [])),
-    )
+    def cwds(self) -> list[str]:
+        """The working directory of each call, in order."""
+        return [str(call[RECORD_CWD]) for call in self.calls]
 
 
-def write_fake_spx(bin_dir: pathlib.Path, journal_path: pathlib.Path) -> pathlib.Path:
-    """Write a fake ``spx`` executable that enforces journal namespace continuity.
+def _verb_words(args: list[str]) -> list[str]:
+    words: list[str] = []
+    for arg in args[2:]:
+        if arg.startswith("--"):
+            break
+        words.append(arg)
+    return words
 
-    The fake records the selector environment present at ``journal open`` and
-    rejects later ``append``, ``read``, or ``seal`` calls whose ``--run`` token
-    or selector differs. This makes the runner boundary test exercise the same
-    class of failure as the real journal backend without reaching into the
-    backend's filesystem layout.
+
+def read_recorded_spx(record_path: pathlib.Path) -> RecordedSpx:
+    """Return the shim's records as an observation; an absent file records none."""
+    if not record_path.is_file():
+        return RecordedSpx([])
+    lines = record_path.read_text(encoding="utf-8").splitlines()
+    return RecordedSpx([json.loads(line) for line in lines if line.strip()])
+
+
+def _option(args: list[str], name: str) -> str:
+    return args[args.index(name) + 1]
+
+
+def review_run_report(record_path: pathlib.Path, run_token: str) -> dict[str, Any]:
+    """Render the review run the recorded ``start`` began, through the floor ``spx``.
+
+    The scope and the checkout come from the recorded ``start`` call; the
+    rendered projection is what the run recorded, read back from ``spx``.
     """
+    starts = [
+        call
+        for call in read_recorded_spx(record_path).calls
+        if call[RECORD_ARGS][:3] == ["verification", "run", "start"]
+    ]
+    if len(starts) != 1:
+        raise RuntimeError(f"expected one recorded start, found {len(starts)}")
+    args = starts[0][RECORD_ARGS]
+    rendered = subprocess.run(  # noqa: S603 — the command comes from the harness
+        [
+            *floor_spx_command(),
+            "verification",
+            "run",
+            "render",
+            "--verification-type",
+            _option(args, "--verification-type"),
+            "--scope-type",
+            _option(args, "--scope-type"),
+            "--scope",
+            _option(args, "--scope"),
+            "--run",
+            run_token,
+        ],
+        cwd=starts[0][RECORD_CWD],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    lines = [line for line in rendered.stdout.splitlines() if line.strip()]
+    return cast("dict[str, Any]", json.loads(lines[-1]))
 
+
+def run_events(report: dict[str, Any], event_type: str) -> list[dict[str, Any]]:
+    """The payload of each event of ``event_type`` in a rendered run, in order."""
+    return [
+        event[EVENT_DATA].get(EVENT_PAYLOAD, event[EVENT_DATA])
+        for event in report[RUN_EVENTS]
+        if event[EVENT_TYPE] == event_type
+    ]
+
+
+def run_terminal_status(report: dict[str, Any]) -> str | None:
+    """The terminal status a rendered run sealed with, or None while it is open."""
+    terminals = [
+        event[EVENT_DATA][TERMINAL_STATUS]
+        for event in report[RUN_EVENTS]
+        if event[EVENT_TYPE] == TERMINAL_EVENT
+    ]
+    return terminals[-1] if terminals else None
+
+
+def write_recording_spx(bin_dir: pathlib.Path) -> pathlib.Path:
+    """Write an ``spx`` shim that records each invocation, then runs the floor build.
+
+    The shim appends one JSON line holding its arguments and working
+    directory to the file the ``SPX_RECORD_PATH`` environment variable names,
+    then replaces itself with the ``spx`` build on the path that meets the
+    repository floor, so the runner meets the real verification-run contract.
+    """
+    executable = shutil.which(floor_spx_command()[0])
+    if executable is None:
+        raise RuntimeError("no spx build on the path meets the repository floor")
     script = bin_dir / "spx"
     script.write_text(
         string.Template(
             """#!/usr/bin/env python3
 import json
 import os
-import pathlib
 import sys
 
-
-def namespace():
-    keys = json.loads(os.environ["SPX_FAKE_NAMESPACE_KEYS"])
-    return {key: os.environ.get(key, "") for key in keys}
-
-
-def option_value(args, name):
-    try:
-        index = args.index(name)
-    except ValueError:
-        return ""
-    try:
-        return args[index + 1]
-    except IndexError:
-        return ""
-
-
-path = pathlib.Path(os.environ["SPX_FAKE_JOURNAL_PATH"])
-if path.is_file():
-    state = json.loads(path.read_text(encoding="utf-8"))
-else:
-    state = {$commands: [], $events: [], $sealed: False}
-
-args = sys.argv[1:]
-if len(args) < 2 or args[0] != "journal":
-    sys.stderr.write("expected spx journal command\\n")
-    raise SystemExit(2)
-
-command = args[1]
-current_namespace = namespace()
-state[$commands].append(command)
-state.setdefault($cwds, []).append(os.getcwd())
-if command == "open":
-    state[$namespace] = current_namespace
-    state[$run_token_key] = $run_token
-    path.write_text(json.dumps(state), encoding="utf-8")
-    print(json.dumps({$run_token_key: $run_token}))
-elif option_value(args, "--run") != state.get($run_token_key):
-    path.write_text(json.dumps(state), encoding="utf-8")
-    sys.stderr.write("journal run not found; open the run before operating on it\\n")
-    raise SystemExit(4)
-elif current_namespace != state.get($namespace):
-    path.write_text(json.dumps(state), encoding="utf-8")
-    sys.stderr.write("journal run not found; open the run before operating on it\\n")
-    raise SystemExit(4)
-elif command == "append":
-    if state[$sealed]:
-        sys.stderr.write("run is sealed\\n")
-        raise SystemExit(3)
-    state[$events].append(json.load(sys.stdin))
-    path.write_text(json.dumps(state), encoding="utf-8")
-    print(json.dumps({"ok": True}))
-elif command == "read":
-    path.write_text(json.dumps(state), encoding="utf-8")
-    print(json.dumps(state[$events]))
-elif command == "seal":
-    state[$sealed] = True
-    path.write_text(json.dumps(state), encoding="utf-8")
-    print(json.dumps({"ok": True}))
-elif command == "render":
-    path.write_text(json.dumps(state), encoding="utf-8")
-    print(json.dumps(state[$events]))
-else:
-    sys.stderr.write(f"unknown command {command}\\n")
-    raise SystemExit(2)
+with open(os.environ[$record_env], "a", encoding="utf-8") as record:
+    record.write(json.dumps({$args: sys.argv[1:], $cwd: os.getcwd()}) + "\\n")
+os.execv($executable, [$executable, *sys.argv[1:]])
 """
         ).substitute(
-            commands=json.dumps(FAKE_JOURNAL_COMMANDS),
-            events=json.dumps(FAKE_JOURNAL_EVENTS),
-            sealed=json.dumps(FAKE_JOURNAL_SEALED),
-            namespace=json.dumps(FAKE_JOURNAL_NAMESPACE),
-            run_token_key=json.dumps(FAKE_JOURNAL_RUN_TOKEN),
-            run_token=json.dumps(FAKE_RUN_TOKEN),
-            cwds=json.dumps(FAKE_JOURNAL_CWDS),
+            record_env=json.dumps(SPX_RECORD_ENV),
+            args=json.dumps(RECORD_ARGS),
+            cwd=json.dumps(RECORD_CWD),
+            executable=json.dumps(executable),
         ),
         encoding="utf-8",
     )
@@ -714,8 +673,8 @@ def make_finding_dict(**overrides: Any) -> dict[str, Any]:
     """Return one synthetic finding dict with every required field populated.
 
     The streaming review emits findings one at a time, so the per-finding
-    validity gate (``review_result.parse_finding_json`` /
-    ``journal_emit.py finding-reported``) parses a single finding document.
+    validity gate (``review_result.parse_finding_json``) parses a single
+    finding document.
     The default is a ``debt``/``architecture`` finding with a valid rule
     citation; callers pass ``**overrides`` to vary a field or construct a
     rejection-path document.

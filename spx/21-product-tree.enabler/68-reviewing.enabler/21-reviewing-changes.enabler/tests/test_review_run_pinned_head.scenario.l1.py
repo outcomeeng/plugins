@@ -1,8 +1,8 @@
 """Scenario evidence for the head ``review_run.py start`` records.
 
 ``l1``: the shipped runner runs as a subprocess against a synthetic repository
-whose origin is a real bare repository beside it, with the journal routed at the
-fake ``spx`` the harness writes. ``FETCH_HEAD`` is written by a real
+whose origin is a real bare repository beside it, with ``spx``
+reached through the recording shim the harness writes. ``FETCH_HEAD`` is written by a real
 ``git fetch`` of the pull-request ref.
 """
 
@@ -42,7 +42,7 @@ def test_a_pull_request_head_survives_the_base_fetch_the_runner_makes(
     the head and an empty changed-file set.
     """
     with pull_request_head_repo() as pull_request:
-        env, _journal_path = runner_env(
+        env, _record_path = runner_env(
             tmp_path,
             pull_request.repo,
             CHANGESET_SCOPE.remote_tracking_ref(pull_request.base_ref),
