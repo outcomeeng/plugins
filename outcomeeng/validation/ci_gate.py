@@ -116,6 +116,34 @@ MAXIMUM_JOB_TIMEOUT_MINUTES: Final = 30
 REUSABLE_WORKFLOW_CALL_KEY: Final = "uses"
 JOB_TIMEOUT_KEY: Final = "timeout-minutes"
 WORKFLOW_FILE_GLOBS: Final = ("*.yml", "*.yaml")
+REVIEW_WORKFLOW_FILE: Final = "product-tree-review.yml"
+REVIEW_CALLER_JOB_NAME: Final = "product-tree-review"
+REVIEW_OUTCOME_JOB_NAME: Final = "review-outcome"
+JOB_NEEDS_KEY: Final = "needs"
+REVIEW_OUTCOME_CONDITION: Final = (
+    f"always() && (needs.{REVIEW_CALLER_JOB_NAME}.result == 'success'"
+    f" || needs.{REVIEW_CALLER_JOB_NAME}.result == 'failure')"
+)
+INNER_REVIEW_JOB_ENVIRONMENT: Final = "REVIEW_JOB"
+INNER_REVIEW_JOB_NAME: Final = f"{REVIEW_CALLER_JOB_NAME} / {REVIEW_CALLER_JOB_NAME}"
+REVIEWER_ENVIRONMENT: Final = "REVIEWER"
+REVIEW_IDENTITY: Final = "claude[bot]"
+REVIEW_RUN_JOBS_ENDPOINT: Final = (
+    "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs"
+)
+REVIEW_OUTCOME_ENDPOINTS: Final = (
+    "repos/$REPO/issues/$PR_NUMBER/comments",
+    "repos/$REPO/pulls/$PR_NUMBER/reviews",
+)
+REVIEW_OUTCOME_IDENTITY_FILTER: Final = f".user.login == env.{REVIEWER_ENVIRONMENT}"
+REVIEW_OUTCOME_START_FILTERS: Final = (
+    ".created_at >= env.STARTED_AT",
+    ".submitted_at >= env.STARTED_AT",
+)
+SKIPPED_REVIEW_TEST: Final = '[[ "$conclusion" == "skipped" ]]'
+NO_OUTCOME_TEST: Final = "(( comments + reviews == 0 ))"
+FAILING_EXIT: Final = "exit 1"
+PASSING_EXIT: Final = "exit 0"
 
 
 __all__ = [
@@ -154,6 +182,23 @@ __all__ = [
     "SOFT_PASS_SHELL_SNIPPETS",
     "TRAP_COMMAND_PREFIX",
     "WORKFLOW_FILE_GLOBS",
+    "REVIEW_WORKFLOW_FILE",
+    "REVIEW_CALLER_JOB_NAME",
+    "REVIEW_OUTCOME_JOB_NAME",
+    "JOB_NEEDS_KEY",
+    "REVIEW_OUTCOME_CONDITION",
+    "INNER_REVIEW_JOB_ENVIRONMENT",
+    "INNER_REVIEW_JOB_NAME",
+    "REVIEWER_ENVIRONMENT",
+    "REVIEW_IDENTITY",
+    "REVIEW_RUN_JOBS_ENDPOINT",
+    "REVIEW_OUTCOME_ENDPOINTS",
+    "REVIEW_OUTCOME_IDENTITY_FILTER",
+    "REVIEW_OUTCOME_START_FILTERS",
+    "SKIPPED_REVIEW_TEST",
+    "NO_OUTCOME_TEST",
+    "FAILING_EXIT",
+    "PASSING_EXIT",
     "CiStepEnvironmentRequirement",
     "CiToolRequirement",
 ]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Final
 
 from outcomeeng.validation import ACTIONLINT_ARGV, SHELLCHECK_ARGV
 from outcomeeng.validation.spx_version import SPX_PACKAGE_NAME
@@ -25,9 +26,26 @@ from outcomeeng.validation.ci_gate import (
     PINNED_VERSION_ENVIRONMENT_SUFFIX,
     SOFT_PASS_SHELL_SNIPPETS,
     TRAP_COMMAND_PREFIX,
+    FAILING_EXIT,
+    INNER_REVIEW_JOB_ENVIRONMENT,
+    INNER_REVIEW_JOB_NAME,
+    NO_OUTCOME_TEST,
+    PASSING_EXIT,
+    REVIEW_CALLER_JOB_NAME,
+    REVIEW_IDENTITY,
+    REVIEW_OUTCOME_CONDITION,
+    REVIEW_OUTCOME_ENDPOINTS,
+    REVIEW_OUTCOME_IDENTITY_FILTER,
+    REVIEW_OUTCOME_START_FILTERS,
+    REVIEW_RUN_JOBS_ENDPOINT,
+    REVIEWER_ENVIRONMENT,
+    SKIPPED_REVIEW_TEST,
 )
 from outcomeeng_testing.harnesses.ci_gate import (
+    ReviewOutcomeJobObservation,
+    ReviewOutcomeStepObservation,
     gate_fixture_path,
+    observe_review_outcome_job,
     observe_ci_toolchain,
     observe_gate_job,
     observe_gate_python_versions,
@@ -426,3 +444,135 @@ def test_spx_built_from_a_pinned_commit_satisfies_the_provisioning_rule() -> Non
         SPX_PACKAGE_NAME in surface
         for surface in (*toolchain.action_references, *toolchain.run_commands)
     )
+
+
+OUTCOME_CHECK_JOB: Final = "outcome-check-job"
+OUTCOME_CHECK_SKIPPED_REVIEW: Final = "outcome-check-skipped-review"
+OUTCOME_CHECK_UNSOFTENED: Final = "outcome-check-unsoftened"
+
+
+def _outcome_step(
+    observation: ReviewOutcomeJobObservation,
+) -> ReviewOutcomeStepObservation | None:
+    """Return the step that reads the inner review job as the review identity."""
+    return next(
+        (
+            step
+            for step in observation.steps
+            if step.environment.get(INNER_REVIEW_JOB_ENVIRONMENT)
+            == INNER_REVIEW_JOB_NAME
+            and step.environment.get(REVIEWER_ENVIRONMENT) == REVIEW_IDENTITY
+        ),
+        None,
+    )
+
+
+def _line_index(lines: tuple[str, ...], fragment: str) -> int | None:
+    return next((index for index, line in enumerate(lines) if fragment in line), None)
+
+
+def _branch_exits(lines: tuple[str, ...], test: str, exit_command: str) -> bool:
+    """Whether the `if` branch on `test` runs `exit_command` before its `fi`."""
+    start = _line_index(lines, test)
+    if start is None or not lines[start].startswith("if "):
+        return False
+    for line in lines[start + 1 :]:
+        if line == "fi":
+            return False
+        if line == exit_command:
+            return True
+    return False
+
+
+def _fails_without_an_outcome(step: ReviewOutcomeStepObservation) -> bool:
+    lines = step.shell_lines
+    return (
+        bool(lines)
+        and lines[0] == FAIL_FAST_PREAMBLE
+        and REVIEW_RUN_JOBS_ENDPOINT in step.run
+        and all(endpoint in step.run for endpoint in REVIEW_OUTCOME_ENDPOINTS)
+        and step.run.count(REVIEW_OUTCOME_IDENTITY_FILTER)
+        == len(REVIEW_OUTCOME_ENDPOINTS)
+        and all(start in step.run for start in REVIEW_OUTCOME_START_FILTERS)
+        and _branch_exits(lines, NO_OUTCOME_TEST, FAILING_EXIT)
+    )
+
+
+def _passes_on_a_skipped_review(step: ReviewOutcomeStepObservation) -> bool:
+    lines = step.shell_lines
+    skip = _line_index(lines, SKIPPED_REVIEW_TEST)
+    first_outcome_read = min(
+        (
+            index
+            for endpoint in REVIEW_OUTCOME_ENDPOINTS
+            if (index := _line_index(lines, endpoint)) is not None
+        ),
+        default=None,
+    )
+    return (
+        skip is not None
+        and first_outcome_read is not None
+        and skip < first_outcome_read
+        and _branch_exits(lines, SKIPPED_REVIEW_TEST, PASSING_EXIT)
+    )
+
+
+def _review_outcome_violations(observation: ReviewOutcomeJobObservation) -> set[str]:
+    """Return the rule slugs of the CI review outcome decision the job breaks."""
+    step = _outcome_step(observation)
+    violations: set[str] = set()
+    if not (
+        observation.present
+        and not observation.calls_reusable_workflow
+        and REVIEW_CALLER_JOB_NAME in observation.needs
+        and observation.condition == REVIEW_OUTCOME_CONDITION
+        and step is not None
+        and _fails_without_an_outcome(step)
+    ):
+        violations.add(OUTCOME_CHECK_JOB)
+    if step is None or not _passes_on_a_skipped_review(step):
+        violations.add(OUTCOME_CHECK_SKIPPED_REVIEW)
+    if observation.present and (
+        observation.continue_on_error not in CONTINUE_ON_ERROR_FALSY
+        or observation.condition != REVIEW_OUTCOME_CONDITION
+        or any(
+            each.has_condition or each.continue_on_error not in CONTINUE_ON_ERROR_FALSY
+            for each in observation.steps
+        )
+    ):
+        violations.add(OUTCOME_CHECK_UNSOFTENED)
+    return violations
+
+
+def test_review_workflow_fails_its_check_without_a_review_outcome() -> None:
+    assert _review_outcome_violations(observe_review_outcome_job()) == set()
+
+
+def test_missing_review_outcome_job_is_detected() -> None:
+    observation = observe_review_outcome_job(
+        gate_fixture_path("review_outcome_absent.yml")
+    )
+
+    assert _review_outcome_violations(observation) == {
+        OUTCOME_CHECK_JOB,
+        OUTCOME_CHECK_SKIPPED_REVIEW,
+    }
+
+
+def test_soft_passed_review_outcome_job_is_detected() -> None:
+    observation = observe_review_outcome_job(
+        gate_fixture_path("review_outcome_softened.yml")
+    )
+
+    assert OUTCOME_CHECK_UNSOFTENED in _review_outcome_violations(observation)
+
+
+def test_review_outcome_from_any_commenter_without_a_skip_branch_is_detected() -> None:
+    observation = observe_review_outcome_job(
+        gate_fixture_path("review_outcome_any_commenter.yml")
+    )
+
+    assert _review_outcome_violations(observation) == {
+        OUTCOME_CHECK_JOB,
+        OUTCOME_CHECK_SKIPPED_REVIEW,
+    }

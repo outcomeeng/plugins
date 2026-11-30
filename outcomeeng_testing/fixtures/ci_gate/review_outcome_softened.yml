@@ -1,0 +1,43 @@
+name: Product Tree Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  product-tree-review:
+    uses: outcomeeng/gh-actions/.github/workflows/product-tree-review.yml@main
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+
+  review-outcome:
+    needs: product-tree-review
+    if: always() && github.actor != 'dependabot[bot]'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require a review outcome for the inspected head
+        if: github.event.pull_request.draft == false
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          REVIEW_JOB: product-tree-review / product-tree-review
+          REVIEWER: claude[bot]
+        run: |
+          set -euo pipefail
+          review=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs" --jq '.jobs[] | select(.name == env.REVIEW_JOB) | [.conclusion // "", .started_at // ""] | @tsv')
+          IFS=$'\t' read -r conclusion started_at <<<"$review"
+          if [[ "$conclusion" == "skipped" ]]; then
+            exit 0
+          fi
+          export STARTED_AT="$started_at"
+          comments=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" --jq '[.[] | select(.user.login == env.REVIEWER and .created_at >= env.STARTED_AT)] | length' | awk '{ total += $1 } END { print total + 0 }')
+          reviews=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/reviews" --jq '[.[] | select(.user.login == env.REVIEWER and .submitted_at != null and .submitted_at >= env.STARTED_AT)] | length' | awk '{ total += $1 } END { print total + 0 }')
+          if (( comments + reviews == 0 )); then
+            exit 1
+          fi

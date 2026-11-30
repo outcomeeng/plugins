@@ -38,6 +38,9 @@ from outcomeeng.validation.ci_gate import (
     PYTHON_SETUP_STEP_NAME,
     REUSABLE_WORKFLOW_CALL_KEY,
     WORKFLOW_FILE_GLOBS,
+    JOB_NEEDS_KEY,
+    REVIEW_OUTCOME_JOB_NAME,
+    REVIEW_WORKFLOW_FILE,
 )
 
 REPO_ROOT: Final = Path(__file__).resolve().parents[2]
@@ -102,6 +105,29 @@ class WorkflowJobObservation:
     job: str
     calls_reusable_workflow: bool
     timeout_minutes: str | None
+
+
+@dataclass(frozen=True)
+class ReviewOutcomeStepObservation:
+    """One step of the review-outcome job: its environment, body, and soft-pass surface."""
+
+    environment: dict[str, str]
+    run: str
+    shell_lines: tuple[str, ...]
+    continue_on_error: str | None
+    has_condition: bool
+
+
+@dataclass(frozen=True)
+class ReviewOutcomeJobObservation:
+    """The review-outcome job of the review workflow, or its absence."""
+
+    present: bool
+    needs: tuple[str, ...]
+    condition: str | None
+    continue_on_error: str | None
+    calls_reusable_workflow: bool
+    steps: tuple[ReviewOutcomeStepObservation, ...]
 
 
 @dataclass(frozen=True)
@@ -283,6 +309,49 @@ def observe_workflow_jobs(
             for job_id, job in jobs.items()
         )
     return tuple(observations)
+
+
+def observe_review_outcome_job(
+    workflow_path: Path | None = None,
+) -> ReviewOutcomeJobObservation:
+    """Return the review workflow's review-outcome job, or an absent observation."""
+    source = (
+        WORKFLOW_DIRECTORY / REVIEW_WORKFLOW_FILE
+        if workflow_path is None
+        else workflow_path
+    )
+    jobs = cast("dict[str, Any]", workflow(source).get(WORKFLOW_JOBS_KEY) or {})
+    job = cast("dict[str, Any] | None", jobs.get(REVIEW_OUTCOME_JOB_NAME))
+    if job is None:
+        return ReviewOutcomeJobObservation(
+            present=False,
+            needs=(),
+            condition=None,
+            continue_on_error=None,
+            calls_reusable_workflow=False,
+            steps=(),
+        )
+    needs = job.get(JOB_NEEDS_KEY, [])
+    steps: list[ReviewOutcomeStepObservation] = []
+    for step in cast("list[dict[str, Any]]", job.get(JOB_STEPS_KEY) or []):
+        run = cast("str", step.get(STEP_RUN_KEY, ""))
+        steps.append(
+            ReviewOutcomeStepObservation(
+                environment=cast("dict[str, str]", step.get(STEP_ENV_KEY) or {}),
+                run=run,
+                shell_lines=tuple(shell_lines(run)),
+                continue_on_error=cast("str | None", step.get(CONTINUE_ON_ERROR_KEY)),
+                has_condition=CONDITION_KEY in step,
+            )
+        )
+    return ReviewOutcomeJobObservation(
+        present=True,
+        needs=(needs,) if isinstance(needs, str) else tuple(needs),
+        condition=cast("str | None", job.get(CONDITION_KEY)),
+        continue_on_error=cast("str | None", job.get(CONTINUE_ON_ERROR_KEY)),
+        calls_reusable_workflow=REUSABLE_WORKFLOW_CALL_KEY in job,
+        steps=tuple(steps),
+    )
 
 
 def observe_spx_source(workflow_path: Path | None = None) -> SpxSourceObservation:

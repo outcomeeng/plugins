@@ -134,3 +134,56 @@ jobs:
     # See README "Per-environment overrides via repo variables" for the
     # complete vars.PRODUCT_TREE_REVIEW_* table and README "Plugins and
     # marketplaces" for the full rationale on plugin installation.
+
+  review-outcome:
+    # A review run can end green and post nothing, which leaves the merge
+    # gate waiting with no failure that prompts a rerun. This job fails the
+    # check when the pull request holds no comment or review by the review
+    # identity created since the review job started.
+    #
+    # The caller job above ends `success` also when the reusable workflow
+    # skips its review job, as it does for a pull request that modifies this
+    # file, so the step reads the inner job itself: a skipped review requires
+    # no outcome, and the mention-triggered review covers that pull request.
+    needs: product-tree-review
+    if: always() && (needs.product-tree-review.result == 'success' || needs.product-tree-review.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      issues: read
+      pull-requests: read
+    steps:
+      - name: Require a review outcome for the inspected head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          REVIEW_JOB: product-tree-review / product-tree-review
+          REVIEWER: claude[bot]
+        run: |
+          set -euo pipefail
+          review=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs" --jq '.jobs[] | select(.name == env.REVIEW_JOB) | [.conclusion // "", .started_at // ""] | @tsv')
+          if [[ -z "$review" ]]; then
+            echo "::error::This run holds no job named '$REVIEW_JOB', so this check cannot find the review it stands for." >&2
+            exit 1
+          fi
+          IFS=$'\t' read -r conclusion started_at <<<"$review"
+          if [[ "$conclusion" == "skipped" ]]; then
+            echo "::notice::The reusable workflow skipped its review job, so this check requires no review outcome; the mention-triggered review covers this pull request."
+            exit 0
+          fi
+          if [[ -z "$started_at" ]]; then
+            echo "::error::The review job '$REVIEW_JOB' ended $conclusion with no start time, so this check cannot date its outcome." >&2
+            exit 1
+          fi
+          export STARTED_AT="$started_at"
+          comments=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" --jq '[.[] | select(.user.login == env.REVIEWER and .created_at >= env.STARTED_AT)] | length' | awk '{ total += $1 } END { print total + 0 }')
+          reviews=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/reviews" --jq '[.[] | select(.user.login == env.REVIEWER and .submitted_at != null and .submitted_at >= env.STARTED_AT)] | length' | awk '{ total += $1 } END { print total + 0 }')
+          if (( comments + reviews == 0 )); then
+            echo "::error::The review job started at $STARTED_AT and ended $conclusion, but the pull request holds no comment and no review by $REVIEWER created since then, so no review outcome stands for this head. Re-run the review." >&2
+            exit 1
+          fi
+          echo "Review outcome found: $comments comment(s) and $reviews review(s) by $REVIEWER since $STARTED_AT."

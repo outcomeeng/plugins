@@ -1,0 +1,29 @@
+name: Product Tree Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  product-tree-review:
+    uses: outcomeeng/gh-actions/.github/workflows/product-tree-review.yml@main
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+
+  review-outcome:
+    needs: product-tree-review
+    if: always() && (needs.product-tree-review.result == 'success' || needs.product-tree-review.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require a review outcome for the inspected head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          comments=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" --jq 'length' | awk '{ total += $1 } END { print total + 0 }')
+          if (( comments == 0 )); then
+            exit 1
+          fi
