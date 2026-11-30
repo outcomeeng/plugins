@@ -6,9 +6,9 @@ malleability: spec
 
 # Reviewing Changes
 
-PROVIDES a verification skill that reviews a working changeset through a single shipped runner, records the review as a sealed `spx journal --type review` run, and returns the raw run token
+PROVIDES a verification skill that reviews a working changeset through a single shipped runner, records the review as a sealed `spx verification run` of type `review` with changeset scope, and returns the raw run token
 SO THAT local reviewers, wrapper agents, and hosted integrations share one durable review record
-CAN project the sealed journal into the surface they own without duplicating review rendering inside the skill
+CAN render the sealed run through `spx verification run render` into the surface they own without duplicating review rendering inside the skill
 
 ## Assertions
 
@@ -17,7 +17,7 @@ CAN project the sealed journal into the surface they own without duplicating rev
 - [start-run-state](tests/test_skill_orchestration.scenario.l2.py):
   - Given `SPX_VERIFY_BASE_REF` set in the environment
   - When `review_run.py start` runs
-  - Then it uses that scope, computes the review-input bundle, opens the review journal, appends the scope-entered event, and returns run state including `runToken`, `statePath`, `diffPath`, `manifestPath`, and `changedFiles`
+  - Then it uses that scope, computes the review-input bundle, starts a `spx verification run` of type `review` with changeset scope `<base>..<head>` and the bundle as its input, and returns run state including `runToken`, `statePath`, `diffPath`, `manifestPath`, and `changedFiles`
 - [base-from-origin-head](tests/test_skill_orchestration.scenario.l2.py):
   - Given no `SPX_VERIFY_BASE_REF`, and `git symbolic-ref refs/remotes/origin/HEAD` resolves
   - When `compute_diff.py` resolves its base
@@ -41,7 +41,7 @@ CAN project the sealed journal into the surface they own without duplicating rev
 - [bundle-dir](tests/test_skill_orchestration.scenario.l2.py):
   - Given `compute_diff.py --bundle-dir <dir>`
   - When it runs
-  - Then it writes a caller-owned scratch review-input bundle outside the git worktree containing `diff.md` and `manifest.json`, and stdout reports the two paths plus the diff byte count and section count, so the reviewer can read the diff with random access while durable review state remains journal-only
+  - Then it writes a caller-owned scratch review-input bundle outside the git worktree containing `diff.md` and `manifest.json`, and stdout reports the two paths plus the diff byte count and section count, so the reviewer can read the diff with random access while durable review state stays in the verification run
 - [start-pins-head](tests/test_review_run_pinned_head.scenario.l1.py):
   - Given `SPX_VERIFY_HEAD_REF=FETCH_HEAD`, where `FETCH_HEAD` names a pull-request head one commit past `origin/<base>`, and a base fetch that rewrites `FETCH_HEAD` to the base tip
   - When `review_run.py start` runs
@@ -50,22 +50,18 @@ CAN project the sealed journal into the surface they own without duplicating rev
 ### Test.Scenario: runner finish
 
 - [finding-sealed](tests/test_skill_orchestration.scenario.l2.py):
-  - Given one raised finding
+  - Given one raised finding in a read file whose scope unit the run holds
   - When `review_run.py append-finding` and then `review_run.py finish` run
-  - Then `append-finding` appends one finding-reported event through the journal, and `finish` appends a terminal run-completed event carrying review status and finding counts, seals the run, removes runner-owned scratch state, and returns only `runToken`
+  - Then `append-finding` records one finding with its disposition through `spx verification run finding add`, and `finish` runs `spx verification run reconcile`, seals the run through `spx verification run finish` with its terminal status, removes runner-owned scratch state, and returns only `runToken`
 - [unexamined-refused](tests/test_skill_orchestration.scenario.l2.py):
-  - Given a changed file that is neither a declared generated extent nor a pure rename and has no scope-advanced event and no unread mark
+  - Given a changed file that is neither a declared generated extent nor a pure rename and that no scope unit accounts for
   - When `review_run.py finish` runs
-  - Then it exits non-zero and names the unexamined files in stderr, so an incomplete review cannot be sealed
-- [unread-file](tests/test_review_run_unread_file.scenario.l2.py):
-  - Given `review_run.py finish --unread-file <path>` naming a file that lists one changed path per line
-  - When `finish` runs
-  - Then it marks each listed path as unread exactly as one `--unread` argument per path does, so an unread set of any size reaches the runner through one argument
+  - Then it exits non-zero, names in stderr each unaccounted path `spx verification run reconcile` reports, and seals nothing, so a review cannot seal over a file the reviewer did not read
 - [checkout-root-run](tests/test_review_run_checkout_root.scenario.l2.py):
   - Given a target repository and a decoy repository, each in its own directory under a fresh scratch directory and each on branch `work` with one commit over `main` that changes `sample.txt`, the target's commit writing "target edit" and the decoy's writing "decoy edit", and a third directory there that is no repository
   - When `review_run.py start --checkout` the target's root runs in the third directory with `SPX_VERIFY_BASE_REF=main`, `append-scope` for `sample.txt` runs in the decoy, `append-finding` runs in the third directory, and `finish` runs in the decoy
   - Then the run's base and head commits are the target's `main` and `work` commits, its branch is `work`, its diff holds the "target edit" change to `sample.txt` and nothing of the decoy, and its diff digest and changed-file entries equal those of the same run started and finished in the target
-  - And exactly one sealed review journal exists, in the target, and the decoy holds none
+  - And exactly one sealed review run exists, in the target, and the decoy holds none
 
 ### Test.Scenario: generated extents
 
@@ -74,13 +70,13 @@ CAN project the sealed journal into the surface they own without duplicating rev
   - When `review_run.py start` runs
   - Then it lists no declared generated extent and treats every changed file as an ordinary changed file
 - [whole-file-extent](tests/test_review_run_generated_extents.scenario.l2.py):
-  - Given a changeset whose changed files include a file that a relation's whole-file output pattern matches
+  - Given a changeset whose changed files include a file that a relation's whole-file output pattern matches, and a scope unit for every other changed file
   - When `review_run.py finish` runs
-  - Then it records the file on the run-completed event as skipped by declaration together with its relation's regenerate command, appends no scope-advanced event and no unread mark for it, and seals a run whose only unexamined files are declared generated extents by its findings rather than as `failed`
+  - Then it records one `clean` accounting unit whose `judgedPaths` lists that file, records no reviewer scope unit for it, and seals the run with the terminal status its findings give
 - [generator-changed](tests/test_review_run_generated_extents.scenario.l2.py):
   - Given a changeset that changes a relation's declared source or generator together with a file that relation's whole-file output pattern matches
   - When `review_run.py start` and then `review_run.py finish` run
-  - Then `start` flags that relation in the returned run state, so the reviewer judges the generator change with the extents as evidence it may read, and `finish` still requires neither a scope-advanced event nor an unread mark for the extent
+  - Then `start` flags that relation in the returned run state, so the reviewer judges the generator change with the extents as evidence it may read, and `finish` still accounts for the extent in the runner's accounting unit and requires no reviewer scope unit for it
 - [declaration-at-base](tests/test_review_run_declaration_base.scenario.l2.py):
   - Given a repository whose `spx/local/generated-sources.toml` differs between the scope's base commit and the head or the working tree
   - When `review_run.py start` runs
@@ -88,18 +84,18 @@ CAN project the sealed journal into the surface they own without duplicating rev
 - [declaration-changed](tests/test_review_run_declaration_changed.scenario.l2.py):
   - Given a changeset whose changed paths include `spx/local/generated-sources.toml`
   - When `review_run.py start` and then `review_run.py finish` run
-  - Then `start` exempts no changed file from coverage by declaration and flags every relation in the returned run state with the changed declaration as the reason, and `finish` names the changed declaration on the run-completed event
+  - Then `start` exempts no changed file from coverage by declaration and flags every relation in the returned run state with the changed declaration as the reason, and `finish` lists no changed file in the runner's accounting unit by declaration
 
 ### Test.Scenario: renames
 
 - [pure-rename](tests/test_review_run_renames.scenario.l2.py):
-  - Given a changeset that renames a file with git rename detection
+  - Given a changeset that renames a file with git rename detection and leaves its content unchanged
   - When `review_run.py start` and then `review_run.py finish` run
-  - Then the changed-file set lists the file once under its new path with its former path recorded, and `finish` records a rename with unchanged content on the run-completed event as renamed without content change, with no scope-advanced event and no unread mark for it
+  - Then the changed-file set lists the file once under its new path with its former path recorded, and `finish` accounts for it in the runner's one `clean` accounting unit, its new path in `judgedPaths` and its former path in `judgedDeletions`, with no reviewer scope unit for it
 - [rename-with-content](tests/test_review_run_renames.scenario.l2.py):
   - Given a changeset that renames a file and changes its content
   - When `review_run.py finish` runs
-  - Then it requires a scope-advanced event or an unread mark for the file under its new path, exactly as for any other changed file
+  - Then it requires a reviewer scope unit for the file under its new path, exactly as for any other changed file
 
 ### Test.Scenario: review result
 
@@ -141,29 +137,22 @@ The `Concern` enum members map to exactly five wire values.
 | evidence     | `evidence`     |
 | architecture | `architecture` |
 
-### Test.Mapping: [projection-severity](tests/test_review_journal_emit.mapping.l1.py)
+### Test.Mapping: terminal-status
 
-Each review severity maps to one severity of the shared run-journal projection, and the projection then owns terminal status rollup from the sealed prefix.
+`review_run.py finish` maps the dispositions of the findings a reconciled run holds to the terminal status it seals the run with.
 
-| Case     | Review severity | Projection severity |
-| -------- | --------------- | ------------------- |
-| blocking | `blocking`      | `reject`            |
-| debt     | `debt`          | `warning`           |
-
-### Test.Mapping: [finish-counts](tests/test_skill_orchestration.mapping.l2.py)
-
-`review_run.py finish` maps each finding's severity to the terminal review count on the run-completed event that the finding increments.
-
-| Case     | Finding                        | Count incremented |
-| -------- | ------------------------------ | ----------------- |
-| blocking | a rejecting `blocking` finding | `blocking`        |
-| debt     | a warning `debt` finding       | `debt`            |
+| Case          | Findings                                   | Terminal status |
+| ------------- | ------------------------------------------ | --------------- |
+| none          | no finding                                 | `approved`      |
+| debt-only     | one or more `debt` findings, no `blocking` | `approved`      |
+| blocking      | one or more `blocking` findings            | `rejected`      |
+| blocking-debt | a `blocking` finding and a `debt` finding  | `rejected`      |
 
 ### Test.Mapping: [unit-and-tracked](tests/test_skill_orchestration.mapping.l2.py)
 
-`review_run.py append-finding` maps a finding payload's optional `unit` and `tracked` fields onto the finding-reported event, carrying each field the payload holds and omitting each field it lacks, and `review_run.py finish` counts a `tracked` `debt` finding toward `debt` as it counts an untracked one.
+`review_run.py append-finding` maps a finding payload's optional `unit` and `tracked` fields onto the finding it records through `spx verification run finding add`, carrying each field the payload holds and omitting each field it lacks, and `review_run.py finish` gives a `tracked` `debt` finding the terminal status it gives an untracked one.
 
-| Case        | Payload fields       | Event data                     |
+| Case        | Payload fields       | Finding data                   |
 | ----------- | -------------------- | ------------------------------ |
 | both-set    | `unit` and `tracked` | `unit` and `tracked`, verbatim |
 | unit-only   | `unit`               | `unit`, verbatim               |
@@ -178,15 +167,6 @@ Each review severity maps to one severity of the shared run-journal projection, 
 | whole-file-match   | a file a relation's whole-file output pattern matches  | a declared generated extent under that relation, with the relation's sources, generator, and regenerate command |
 | no-match           | a file no relation's whole-file output pattern matches | an ordinary changed file                                                                                        |
 | declaration-absent | any file, with no declaration at the base              | an ordinary changed file, with no extent                                                                        |
-
-### Test.Mapping: [render-count](tests/test_review_journal_emit.mapping.l1.py)
-
-`journal_emit.py render` is a helper projection over sealed journal events for compatibility tests, while the live skill path returns only the run token; it maps each finding severity in the sealed prefix to the class its count line counts, such as `BLOCKING: 1, DEBT: 1` for one finding of each.
-
-| Case     | Finding severity | Count-line class |
-| -------- | ---------------- | ---------------- |
-| blocking | `blocking`       | `BLOCKING`       |
-| debt     | `debt`           | `DEBT`           |
 
 ### Test.Mapping: [rule-citation](tests/test_review_result.mapping.l1.py)
 
@@ -206,14 +186,15 @@ Each review severity maps to one severity of the shared run-journal projection, 
 
 ### Test.Compliance: runner boundaries
 
-- [stale-base-relayed](tests/test_stale_base_relay.compliance.l1.py): ALWAYS: `review_run.py start` relays the shared resolver's stale-base refusal for a head behind the fetched `origin/<base>` tip — the dedicated exit code and the diagnostic, with no run state — before it opens a journal, so no review run records a tree that cannot merge
+- [stale-base-relayed](tests/test_stale_base_relay.compliance.l1.py): ALWAYS: `review_run.py start` relays the shared resolver's stale-base refusal for a head behind the fetched `origin/<base>` tip — the dedicated exit code and the diagnostic, with no run state — before it starts a verification run, so no review run records a tree that cannot merge
 - [unfetchable-base](tests/test_stale_base_relay.compliance.l1.py): ALWAYS: `review_run.py start` reports a base it cannot fetch or resolve as one stderr diagnostic line carrying git's own message and a nonzero exit, with no run state and no traceback
-- [empty-scope-stops](tests/test_review_run_empty_scope.compliance.l1.py): NEVER: `review_run.py start` opens a review journal for a scope whose committed, staged, unstaged and untracked sections hold no changed path; it exits nonzero with one stderr diagnostic naming the base and head commit ids and returns no run state, so no review seals a verdict over an empty diff
-- [region-output-ordinary](tests/test_review_run_generated_extents.compliance.l2.py): NEVER: `review_run.py start` treats a region-bounded output of a relation — a `file` with `begin` and `end` markers — as a declared generated extent; the file stays an ordinary changed file that requires a scope-advanced event or an unread mark
+- [empty-scope-stops](tests/test_review_run_empty_scope.compliance.l1.py): NEVER: `review_run.py start` starts a review verification run for a scope whose committed, staged, unstaged and untracked sections hold no changed path; it exits nonzero with one stderr diagnostic naming the base and head commit ids and returns no run state, so no review seals a verdict over an empty diff
+- [region-output-ordinary](tests/test_review_run_generated_extents.compliance.l2.py): NEVER: `review_run.py start` treats a region-bounded output of a relation — a `file` with `begin` and `end` markers — as a declared generated extent; the file stays an ordinary changed file that requires a reviewer scope unit
 - [scratch-only-writes](tests/test_reviewing_changes.compliance.l1.py): ALWAYS: scripts under `plugins/product-tree/skills/review-changes/scripts/` write no durable review state directly; `compute_diff.py` writes only the caller-owned scratch review-input bundle files, and `review_run.py` writes and removes only runner-owned scratch state
 - [stdlib-only](tests/test_reviewing_changes.compliance.l1.py): NEVER: any script under `plugins/product-tree/skills/review-changes/scripts/` imports a third-party package, depends on `uv` at runtime, or imports any `outcomeeng_*` module — stdlib only per the Plugin Portability Constraints in `AGENTS.md`
 - token-only-output: NEVER: the live `review-changes` skill path renders, summarizes, counts, or restates findings for the caller; caller-facing output is the raw run token
-- [checkout-root-state](tests/test_review_run_checkout_root.compliance.l2.py): ALWAYS: `review_run.py start` records the checkout root it receives in the run state, and `start`, `append-scope`, `append-finding` and `finish` run every git and `spx journal` command with that root as the working directory and read no repository from the working directory of the process
+- [checkout-root-state](tests/test_review_run_checkout_root.compliance.l2.py): ALWAYS: `review_run.py start` records the checkout root it receives in the run state, and `start`, `append-scope`, `append-finding` and `finish` run every git and `spx verification run` command with that root as the working directory and read no repository from the working directory of the process
+- retired-review-journal: NEVER: the product-tree plugin ships `journal_emit.py` under the `review-changes` skill or `render_review_run.py` under the `project-run-journal` skill, and no script under `review-changes` runs `spx journal`
 - [checkout-root-refused](tests/test_review_run_checkout_root.compliance.l2.py): ALWAYS: `review_run.py start` refuses a run whose `--checkout` is absent or names no repository checkout with one stderr diagnostic naming the value and a nonzero exit, and writes no run state
 
 ### Test.Compliance: identity and citations
@@ -224,11 +205,11 @@ Each review severity maps to one severity of the shared run-journal projection, 
 
 ### Audit: scope and coverage
 
-- read-before-advance: The review skill advances a changed file's scope only after reading the file, and marks every changed file it does not read as unread before it finishes, except a declared generated extent and a pure rename, which the runner accounts for without a scope-advanced event or an unread mark, per [`spx/21-product-tree.enabler/16-verification.enabler/13-run-journal.adr.md`](spx/21-product-tree.enabler/16-verification.enabler/13-run-journal.adr.md).
+- read-before-advance: The review skill records a changed file's scope unit only after reading the file, `clean` or, when a finding sits in it, `finding`, and records no scope unit for a file it did not read, so the run seals only once the reviewer has read every changed file other than a declared generated extent and a pure rename, which the runner's accounting unit accounts for, per [`spx/21-product-tree.enabler/16-verification.enabler/13-run-journal.adr.md`](spx/21-product-tree.enabler/16-verification.enabler/13-run-journal.adr.md).
 - no-commit-branch-export: The reviewer agent never exports a commit as the branch identity for a commit-range input, per [`spx/21-product-tree.enabler/16-verification.enabler/13-run-journal.adr.md`](spx/21-product-tree.enabler/16-verification.enabler/13-run-journal.adr.md).
 - pr-head-pinned: For a pull-request reference, the wrapper agent resolves `FETCH_HEAD` to its full commit id with `git rev-parse` right after `git fetch origin pull/<n>/head`, and states that id as `SPX_VERIFY_HEAD_REF`; a pull-request review whose head assignment names `FETCH_HEAD` or another ref a later fetch can move fails the audit.
 - consumer-scope: The review scope extends from changed files to every unchanged consumer of a changed governing declaration — a full-path citation of the changed decision or spec, a rendering or generated output the repository's declared generated-source relations derive from it, a consumer or specialization the loaded governance names, or a sibling specialization under a changed superset rule — discovered through read-only search bounded to those declared relationships and never through an unbounded repository-wide semantic search, with a contradiction reported as a `consistency` finding at the consumer's location.
-- consumer-not-scope: Consumer discovery leaves the journal's scope coverage on the changed-file set; an inspected unchanged consumer is a finding site, never an `append-scope` unit, so a probe or consumer inspection that finds no defect appends no event and the finding-only journal contract holds.
+- consumer-not-scope: Consumer discovery leaves the run's scope units on the changed-file set; an inspected unchanged consumer is a finding site, never an `append-scope` unit, so a probe or consumer inspection that finds no defect records nothing.
 - single-pass: Each pass against a given changeset surfaces every finding the changeset exhibits in that single pass; no pass carries continuity to another, and a finding missed on this pass has no second chance unless the diff itself changes.
 
 ### Audit: review prompt
@@ -253,5 +234,6 @@ Each review severity maps to one severity of the shared run-journal projection, 
 - observed-absence: The verification skill emits a `blocking` finding asserting absence of a file or fact only when the diff itself contains the deletion or omission, and asserts no missing artifact it cannot observe.
 - stale-eval-history: No review raises a finding on the sole ground that an eval's `history.jsonl` records a run on an earlier commit than the head, because evaluate runs in CI only on an operator's dispatch, so the history file is a trend record and never a result the changeset owes, per `scope-by-type` in [`spx/31-outcomeeng.enabler/31-verification.enabler/14-verification.pdr.md`](spx/31-outcomeeng.enabler/31-verification.enabler/14-verification.pdr.md).
 - known-diffs: Known-clean diffs yield zero `blocking` findings, and known-broken diffs yield at least one `blocking` finding.
-- journal-only-state: The wrapper agent writes no review artifact outside `spx journal`; durable review state is the sealed review journal prefix.
+- run-only-state: The wrapper agent writes no review artifact outside `spx verification run`; durable review state is the sealed review verification run.
+- render-through-run: Every caller that reads a review, `apply`, `merging-standards` and its `merge-policy.md` included, renders the sealed run through `spx verification run render` and reads no review through `spx journal` or a sealed-run index.
 - checkout-root-input: The `review-changes` skill takes the absolute root of the checkout under review as its input and passes it unchanged to `review_run.py start` as `--checkout`, and the `changes-reviewer` agent and every other caller supply it; a caller that omits the root, or a skill step that passes another value, fails the audit.

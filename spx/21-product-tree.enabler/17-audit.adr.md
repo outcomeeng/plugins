@@ -23,7 +23,7 @@ SO THAT every changed path is either audited by the skill its registered artifac
 - no-language-auditor-agents: No language-specific auditor agent (`{lang}-architecture-auditor`, `{lang}-code-auditor`, `{lang}-test-auditor`) exists; language concerns reach an audit through skills composed inside the `implementation-auditor`.
 - no-per-language-orchestrators: No plugin ships a per-language audit-orchestration agent such as `typescript-audit-orchestrator`; the implementation-auditor context serves every language by skill dispatch.
 - language-audit-skills: Every marketplace plugin that ships an `author-{lang}-code` skill ships `audit-{lang}-code`, `audit-{lang}-test`, and `audit-{lang}-architecture` skills.
-- skills-reach-policy: Audit wrapper agents reach audit policy and the audit verification run only by invoking audit skills; review agents reach review policy and the review journal only by invoking the `review-changes` skill.
+- skills-reach-policy: Audit wrapper agents reach audit policy and the audit verification run only by invoking audit skills; review agents reach review policy and the review verification run only by invoking the `review-changes` skill.
 - dispatch-wrapper-only: The main conversation reaches an implementation audit only by dispatching the `implementation-auditor` wrapper agent — the dispatched agent's isolated context produces the verdict, per `dispatch-to-separate-verifier` in [`spx/31-outcomeeng.enabler/31-verification.enabler/14-verification.pdr.md`](spx/31-outcomeeng.enabler/31-verification.enabler/14-verification.pdr.md).
 - no-in-place-skill: The main conversation never invokes an implementation-audit skill in place to produce a verdict; an audit runs in the isolated wrapper-agent context.
 
