@@ -1,0 +1,498 @@
+/* GENERATED FILE: DO NOT EDIT.
+   Source: src/design-system/tokens.ts
+   Written by: just design-system */
+
+@import url("https://fonts.googleapis.com/css2?family=Commissioner:wght,FLAR@100..900,0..100&family=Fira+Mono:wght@400;500;700&display=swap");
+
+:root {
+  /* Gray scale */
+  --gray-10: oklch(0.995 0.003 90);
+  --gray-25: oklch(0.99 0.003 90);
+  --gray-50: oklch(0.98 0.003 90);
+  --gray-75: oklch(0.96 0.003 90);
+  --gray-100: oklch(0.95 0.003 90);
+  --gray-200: oklch(0.9 0.003 90);
+  --gray-300: oklch(0.8 0.003 90);
+  --gray-400: oklch(0.65 0.003 90);
+  --gray-500: oklch(0.45 0.003 90);
+  --gray-600: oklch(0.33 0.003 90);
+  --gray-700: oklch(0.27 0.003 90);
+  --gray-750: oklch(0.225 0.003 90);
+  --gray-800: oklch(0.18 0.003 90);
+  --gray-850: oklch(0.135 0.003 90);
+  --gray-900: oklch(0.09 0.003 90);
+  --gray-950: oklch(0.03 0.003 90);
+  --gray-975: oklch(0.02 0.003 90);
+
+  /* Brand */
+  --brand-dark: oklch(0.72 0.14 90);
+  --brand-light: oklch(0.5 0.14 90);
+  --brand-dark-hover: oklch(0.78 0.14 90);
+  --brand-dark-pressed: oklch(0.84 0.14 90);
+  --brand-light-hover: oklch(0.45 0.14 90);
+  --brand-light-pressed: oklch(0.4 0.14 90);
+  --brand-muted: oklch(0.72 0.07 90);
+  --brand-muted-light: oklch(0.92 0.04 90);
+  --brand-deep: oklch(0.3 0.1 90);
+
+  /* High-contrast backgrounds */
+  --bg-deep-black: oklch(0 0 0);
+  --bg-pure-white: oklch(1 0 0);
+
+  /* Status colours */
+  --status-success-dark: oklch(0.62 0.22 145);
+  --status-error-dark: oklch(0.58 0.23 25);
+  --status-warning-dark: oklch(0.72 0.19 75);
+  --status-info-dark: oklch(0.58 0.19 250);
+  --status-success-light: oklch(0.4 0.14 145);
+  --status-error-light: oklch(0.45 0.18 25);
+  --status-warning-light: oklch(0.5 0.15 75);
+  --status-info-light: oklch(0.42 0.15 250);
+  --status-success-light-hc: oklch(0.35 0.16 145);
+  --status-error-light-hc: oklch(0.4 0.2 25);
+  --status-warning-light-hc: oklch(0.45 0.17 75);
+  --status-info-light-hc: oklch(0.37 0.17 250);
+
+  /* Alpha colours */
+  --gray-alpha-50: oklch(0.98 0.003 90 / 0.5);
+  --gray-alpha-100: oklch(0.95 0.003 90 / 0.7);
+  --gray-alpha-200: oklch(0.9 0.003 90 / 0.85);
+  --glow-dark: oklch(0.72 0.14 90 / 0.2);
+  --selection-dark: oklch(0.72 0.14 90 / 0.4);
+  --selection-light: oklch(0.5 0.14 90 / 0.25);
+  --shadow-recess: oklch(0.02 0.003 90 / 0.35);
+  --shadow-recess-light: oklch(0.3 0.005 90 / 0.05);
+  --surface-border-dark: oklch(0.98 0.003 90 / 0.2);
+  --surface-border-dark-hc: oklch(0.98 0.003 90 / 0.4);
+  --shadow-soft: oklch(0.3 0.005 90 / 0.1);
+  --shadow-hard: oklch(0.3 0.005 90 / 0.18);
+  --shadow-white-hard: oklch(1 0 0 / 0.1);
+  --shadow-white-soft: oklch(1 0 0 / 0.06);
+  --shadow-white-hard-strong: oklch(1 0 0 / 0.15);
+  --shadow-white-soft-strong: oklch(1 0 0 / 0.09);
+  --control-rim-highlight: oklch(1 0 0 / 0.05);
+  --overlay-hover-dark: oklch(0.9 0.003 90 / 0.15);
+  --overlay-hover-light: oklch(0.2 0.003 90 / 0.07);
+  --overlay-pressed-dark: oklch(0.9 0.003 90 / 0.2);
+  --overlay-pressed-light: oklch(0.2 0.003 90 / 0.11);
+
+  /* Font families */
+  --font-sans: "Commissioner", "Source Sans 3", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-display: "Commissioner", "Source Sans 3", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "Fira Mono", "Fira Code", "JetBrains Mono", monospace;
+  --flar-display: 70;
+
+  /* Type scale */
+  --text-xs: 0.75rem;
+  --text-xs--line-height: 1.333;
+  --text-xs--font-weight: 500;
+  --text-sm: 0.875rem;
+  --text-sm--line-height: 1.5;
+  --text-sm--font-weight: 400;
+  --text-base: 1rem;
+  --text-base--line-height: 1.5;
+  --text-base--font-weight: 400;
+  --text-lg: 1.25rem;
+  --text-lg--line-height: 1.6;
+  --text-lg--font-weight: 600;
+  --text-xl: 1.5rem;
+  --text-xl--line-height: 1.333;
+  --text-xl--font-weight: 600;
+  --text-2xl: 2rem;
+  --text-2xl--line-height: 1.25;
+  --text-2xl--font-weight: 600;
+  --text-3xl: 2.5rem;
+  --text-3xl--line-height: 1.2;
+  --text-3xl--font-weight: 700;
+  --text-4xl: 3rem;
+  --text-4xl--line-height: 1.167;
+  --text-4xl--font-weight: 700;
+
+  /* Spacing */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --space-16: 64px;
+
+  /* Radii */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+}
+
+:root, [data-theme="dark"] {
+  --background: var(--gray-900);
+  --foreground: var(--gray-50);
+  --card: var(--gray-800);
+  --card-foreground: var(--gray-50);
+  --card-hover: var(--gray-750);
+  --card-pressed: var(--gray-700);
+  --popover: var(--gray-700);
+  --popover-foreground: var(--gray-50);
+  --primary: var(--gray-50);
+  --primary-foreground: var(--gray-900);
+  --primary-hover: var(--gray-300);
+  --primary-pressed: var(--gray-400);
+  --secondary: var(--gray-700);
+  --secondary-foreground: var(--gray-50);
+  --secondary-hover: var(--gray-600);
+  --secondary-pressed: var(--gray-500);
+  --muted: var(--gray-900);
+  --muted-foreground: var(--gray-400);
+  --accent: var(--brand-dark);
+  --accent-foreground: var(--gray-950);
+  --accent-hover: var(--brand-dark-hover);
+  --accent-pressed: var(--brand-dark-pressed);
+  --accent-muted: var(--brand-deep);
+  --destructive: var(--status-error-dark);
+  --destructive-foreground: var(--gray-50);
+  --border: var(--gray-600);
+  --input: var(--gray-600);
+  --ring: var(--brand-dark);
+  --status-success: var(--status-success-dark);
+  --status-error: var(--status-error-dark);
+  --status-warning: var(--status-warning-dark);
+  --status-info: var(--status-info-dark);
+  --text-secondary: var(--gray-300);
+  --text-disabled: var(--gray-600);
+  --border-subtle: var(--gray-700);
+  --border-strong: var(--gray-500);
+  --focus-ring: var(--brand-dark);
+  --glow: var(--glow-dark);
+  --selection-bg: var(--selection-dark);
+  --overlay-hover: var(--overlay-hover-dark);
+  --overlay-pressed: var(--overlay-pressed-dark);
+  --surface-border-color: var(--surface-border-dark);
+  --elevation-recess: inset 0 0 var(--recess-blur) 0 var(--shadow-recess);
+  --elevation-raised: inset 0 1px 0 0 var(--control-rim-highlight), 0 0px 2px var(--shadow-white-hard), 0 1px 4px var(--shadow-white-soft);
+  --elevation-floating: 0 1px 3px var(--shadow-white-hard), 0 4px 12px var(--shadow-white-soft);
+  --elevation-dialog: 0 2px 6px var(--shadow-white-hard-strong), 0 8px 24px var(--shadow-white-soft-strong);
+  --control-elevation-raised: inset 0 1px 0 0 var(--control-rim-highlight), 0 1px 2px 0 var(--shadow-white-hard), 0 1px 3px 0 var(--shadow-white-soft);
+  --recess-blur: 12px;
+  --motion-state: 150ms ease;
+  --motion-ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
+  --surface-border-width: 0.5px;
+}
+
+[data-theme="dark-hc"], [data-theme="dark"][data-contrast="high"] {
+  --background: var(--bg-deep-black);
+  --foreground: var(--gray-50);
+  --card: var(--gray-800);
+  --card-foreground: var(--gray-50);
+  --card-hover: var(--gray-750);
+  --card-pressed: var(--gray-700);
+  --popover: var(--gray-700);
+  --popover-foreground: var(--gray-50);
+  --primary: var(--gray-50);
+  --primary-foreground: var(--bg-deep-black);
+  --primary-hover: var(--gray-300);
+  --primary-pressed: var(--gray-500);
+  --secondary: var(--gray-700);
+  --secondary-foreground: var(--gray-50);
+  --secondary-hover: var(--gray-600);
+  --secondary-pressed: var(--gray-500);
+  --muted: var(--bg-deep-black);
+  --muted-foreground: var(--gray-400);
+  --accent: var(--brand-dark);
+  --accent-foreground: var(--gray-950);
+  --accent-hover: var(--brand-dark-hover);
+  --accent-pressed: var(--brand-dark-pressed);
+  --accent-muted: var(--brand-deep);
+  --destructive: var(--status-error-dark);
+  --destructive-foreground: var(--gray-50);
+  --border: var(--gray-500);
+  --input: var(--gray-500);
+  --ring: var(--brand-dark);
+  --status-success: var(--status-success-dark);
+  --status-error: var(--status-error-dark);
+  --status-warning: var(--status-warning-dark);
+  --status-info: var(--status-info-dark);
+  --text-secondary: var(--gray-300);
+  --text-disabled: var(--gray-600);
+  --border-subtle: var(--gray-600);
+  --border-strong: var(--gray-400);
+  --focus-ring: var(--brand-dark);
+  --glow: var(--glow-dark);
+  --selection-bg: var(--selection-dark);
+  --overlay-hover: var(--overlay-hover-dark);
+  --overlay-pressed: var(--overlay-pressed-dark);
+  --surface-border-color: var(--surface-border-dark-hc);
+  --elevation-recess: inset 0 0 var(--recess-blur) 0 var(--shadow-recess);
+  --elevation-raised: inset 0 1px 0 0 var(--control-rim-highlight), 0 0px 2px var(--shadow-white-hard), 0 1px 4px var(--shadow-white-soft);
+  --elevation-floating: 0 1px 3px var(--shadow-white-hard), 0 4px 12px var(--shadow-white-soft);
+  --elevation-dialog: 0 2px 6px var(--shadow-white-hard-strong), 0 8px 24px var(--shadow-white-soft-strong);
+  --control-elevation-raised: inset 0 1px 0 0 var(--control-rim-highlight), 0 1px 2px 0 var(--shadow-white-hard), 0 1px 3px 0 var(--shadow-white-soft);
+  --recess-blur: 12px;
+  --motion-state: 150ms ease;
+  --motion-ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
+  --surface-border-width: 1px;
+}
+
+[data-theme="light"] {
+  --background: var(--gray-75);
+  --foreground: var(--gray-900);
+  --card: var(--gray-25);
+  --card-foreground: var(--gray-900);
+  --card-hover: var(--gray-100);
+  --card-pressed: var(--gray-200);
+  --popover: var(--bg-pure-white);
+  --popover-foreground: var(--gray-900);
+  --primary: var(--gray-900);
+  --primary-foreground: var(--gray-75);
+  --primary-hover: var(--gray-700);
+  --primary-pressed: var(--gray-600);
+  --secondary: var(--gray-200);
+  --secondary-foreground: var(--gray-900);
+  --secondary-hover: var(--gray-300);
+  --secondary-pressed: var(--gray-400);
+  --muted: var(--gray-75);
+  --muted-foreground: var(--gray-500);
+  --accent: var(--brand-light);
+  --accent-foreground: var(--gray-50);
+  --accent-hover: var(--brand-light-hover);
+  --accent-pressed: var(--brand-light-pressed);
+  --accent-muted: var(--brand-muted-light);
+  --destructive: var(--status-error-light);
+  --destructive-foreground: var(--gray-75);
+  --border: var(--gray-300);
+  --input: var(--gray-300);
+  --ring: var(--brand-light);
+  --status-success: var(--status-success-light);
+  --status-error: var(--status-error-light);
+  --status-warning: var(--status-warning-light);
+  --status-info: var(--status-info-light);
+  --text-secondary: var(--gray-600);
+  --text-disabled: var(--gray-400);
+  --border-subtle: var(--gray-200);
+  --border-strong: var(--gray-400);
+  --focus-ring: var(--brand-light);
+  --glow: var(--glow-dark);
+  --selection-bg: var(--selection-light);
+  --overlay-hover: var(--overlay-hover-light);
+  --overlay-pressed: var(--overlay-pressed-light);
+  --surface-border-color: var(--gray-300);
+  --elevation-recess: inset 0 0 var(--recess-blur) 0 var(--shadow-recess-light);
+  --elevation-raised: 0 1px 2px var(--shadow-hard), 0 2px 8px var(--shadow-soft);
+  --elevation-floating: 0 2px 4px var(--shadow-hard), 0 8px 24px var(--shadow-soft);
+  --elevation-dialog: 0 4px 8px var(--shadow-hard), 0 16px 48px var(--shadow-soft);
+  --control-elevation-raised: 0 1px 2px 0 var(--shadow-hard), 0 1px 3px 0 var(--shadow-soft);
+  --recess-blur: 12px;
+  --motion-state: 150ms ease;
+  --motion-ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
+  --surface-border-width: 0.5px;
+}
+
+[data-theme="light-hc"], [data-theme="light"][data-contrast="high"] {
+  --background: var(--gray-50);
+  --foreground: var(--gray-950);
+  --card: var(--gray-10);
+  --card-foreground: var(--gray-950);
+  --card-hover: var(--gray-75);
+  --card-pressed: var(--gray-100);
+  --popover: var(--bg-pure-white);
+  --popover-foreground: var(--gray-950);
+  --primary: var(--gray-950);
+  --primary-foreground: var(--gray-50);
+  --primary-hover: var(--gray-700);
+  --primary-pressed: var(--gray-500);
+  --secondary: var(--gray-100);
+  --secondary-foreground: var(--gray-950);
+  --secondary-hover: var(--gray-300);
+  --secondary-pressed: var(--gray-500);
+  --muted: var(--gray-50);
+  --muted-foreground: var(--gray-600);
+  --accent: var(--brand-light);
+  --accent-foreground: var(--gray-50);
+  --accent-hover: var(--brand-light-hover);
+  --accent-pressed: var(--brand-light-pressed);
+  --accent-muted: var(--brand-muted-light);
+  --destructive: var(--status-error-light-hc);
+  --destructive-foreground: var(--gray-50);
+  --border: var(--gray-500);
+  --input: var(--gray-500);
+  --ring: var(--brand-light);
+  --status-success: var(--status-success-light-hc);
+  --status-error: var(--status-error-light-hc);
+  --status-warning: var(--status-warning-light-hc);
+  --status-info: var(--status-info-light-hc);
+  --text-secondary: var(--gray-600);
+  --text-disabled: var(--gray-400);
+  --border-subtle: var(--gray-600);
+  --border-strong: var(--gray-950);
+  --focus-ring: var(--brand-light);
+  --glow: var(--glow-dark);
+  --selection-bg: var(--selection-light);
+  --overlay-hover: var(--overlay-hover-light);
+  --overlay-pressed: var(--overlay-pressed-light);
+  --surface-border-color: var(--gray-700);
+  --elevation-recess: inset 0 0 var(--recess-blur) 0 var(--shadow-recess-light);
+  --elevation-raised: 0 1px 2px var(--shadow-hard), 0 2px 8px var(--shadow-soft);
+  --elevation-floating: 0 2px 4px var(--shadow-hard), 0 8px 24px var(--shadow-soft);
+  --elevation-dialog: 0 4px 8px var(--shadow-hard), 0 16px 48px var(--shadow-soft);
+  --control-elevation-raised: 0 1px 2px 0 var(--shadow-hard), 0 1px 3px 0 var(--shadow-soft);
+  --recess-blur: 12px;
+  --motion-state: 150ms ease;
+  --motion-ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
+  --surface-border-width: 1px;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]):not([data-contrast]) {
+    --background: var(--gray-75);
+    --foreground: var(--gray-900);
+    --card: var(--gray-25);
+    --card-foreground: var(--gray-900);
+    --card-hover: var(--gray-100);
+    --card-pressed: var(--gray-200);
+    --popover: var(--bg-pure-white);
+    --popover-foreground: var(--gray-900);
+    --primary: var(--gray-900);
+    --primary-foreground: var(--gray-75);
+    --primary-hover: var(--gray-700);
+    --primary-pressed: var(--gray-600);
+    --secondary: var(--gray-200);
+    --secondary-foreground: var(--gray-900);
+    --secondary-hover: var(--gray-300);
+    --secondary-pressed: var(--gray-400);
+    --muted: var(--gray-75);
+    --muted-foreground: var(--gray-500);
+    --accent: var(--brand-light);
+    --accent-foreground: var(--gray-50);
+    --accent-hover: var(--brand-light-hover);
+    --accent-pressed: var(--brand-light-pressed);
+    --accent-muted: var(--brand-muted-light);
+    --destructive: var(--status-error-light);
+    --destructive-foreground: var(--gray-75);
+    --border: var(--gray-300);
+    --input: var(--gray-300);
+    --ring: var(--brand-light);
+    --status-success: var(--status-success-light);
+    --status-error: var(--status-error-light);
+    --status-warning: var(--status-warning-light);
+    --status-info: var(--status-info-light);
+    --text-secondary: var(--gray-600);
+    --text-disabled: var(--gray-400);
+    --border-subtle: var(--gray-200);
+    --border-strong: var(--gray-400);
+    --focus-ring: var(--brand-light);
+    --glow: var(--glow-dark);
+    --selection-bg: var(--selection-light);
+    --overlay-hover: var(--overlay-hover-light);
+    --overlay-pressed: var(--overlay-pressed-light);
+    --surface-border-color: var(--gray-300);
+    --elevation-recess: inset 0 0 var(--recess-blur) 0 var(--shadow-recess-light);
+    --elevation-raised: 0 1px 2px var(--shadow-hard), 0 2px 8px var(--shadow-soft);
+    --elevation-floating: 0 2px 4px var(--shadow-hard), 0 8px 24px var(--shadow-soft);
+    --elevation-dialog: 0 4px 8px var(--shadow-hard), 0 16px 48px var(--shadow-soft);
+    --control-elevation-raised: 0 1px 2px 0 var(--shadow-hard), 0 1px 3px 0 var(--shadow-soft);
+    --recess-blur: 12px;
+    --motion-state: 150ms ease;
+    --motion-ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
+    --surface-border-width: 0.5px;
+  }
+}
+
+@media (prefers-color-scheme: dark) and (prefers-contrast: more) {
+  :root:not([data-theme]):not([data-contrast]) {
+    --background: var(--bg-deep-black);
+    --primary-foreground: var(--bg-deep-black);
+    --primary-pressed: var(--gray-500);
+    --muted: var(--bg-deep-black);
+    --border: var(--gray-500);
+    --input: var(--gray-500);
+    --border-subtle: var(--gray-600);
+    --border-strong: var(--gray-400);
+    --surface-border-color: var(--surface-border-dark-hc);
+    --surface-border-width: 1px;
+  }
+}
+
+@media (prefers-color-scheme: light) and (prefers-contrast: more) {
+  :root:not([data-theme]):not([data-contrast]) {
+    --background: var(--gray-50);
+    --foreground: var(--gray-950);
+    --card: var(--gray-10);
+    --card-foreground: var(--gray-950);
+    --card-hover: var(--gray-75);
+    --card-pressed: var(--gray-100);
+    --popover-foreground: var(--gray-950);
+    --primary: var(--gray-950);
+    --primary-foreground: var(--gray-50);
+    --primary-pressed: var(--gray-500);
+    --secondary: var(--gray-100);
+    --secondary-foreground: var(--gray-950);
+    --secondary-pressed: var(--gray-500);
+    --muted: var(--gray-50);
+    --muted-foreground: var(--gray-600);
+    --destructive: var(--status-error-light-hc);
+    --destructive-foreground: var(--gray-50);
+    --border: var(--gray-500);
+    --input: var(--gray-500);
+    --status-success: var(--status-success-light-hc);
+    --status-error: var(--status-error-light-hc);
+    --status-warning: var(--status-warning-light-hc);
+    --status-info: var(--status-info-light-hc);
+    --border-subtle: var(--gray-600);
+    --border-strong: var(--gray-950);
+    --surface-border-color: var(--gray-700);
+    --surface-border-width: 1px;
+  }
+}
+
+@media (prefers-contrast: more) {
+  [data-theme="dark"]:not([data-contrast]) {
+    --background: var(--bg-deep-black);
+    --primary-foreground: var(--bg-deep-black);
+    --primary-pressed: var(--gray-500);
+    --muted: var(--bg-deep-black);
+    --border: var(--gray-500);
+    --input: var(--gray-500);
+    --border-subtle: var(--gray-600);
+    --border-strong: var(--gray-400);
+    --surface-border-color: var(--surface-border-dark-hc);
+    --surface-border-width: 1px;
+  }
+}
+
+@media (prefers-contrast: more) {
+  [data-theme="light"]:not([data-contrast]) {
+    --background: var(--gray-50);
+    --foreground: var(--gray-950);
+    --card: var(--gray-10);
+    --card-foreground: var(--gray-950);
+    --card-hover: var(--gray-75);
+    --card-pressed: var(--gray-100);
+    --popover-foreground: var(--gray-950);
+    --primary: var(--gray-950);
+    --primary-foreground: var(--gray-50);
+    --primary-pressed: var(--gray-500);
+    --secondary: var(--gray-100);
+    --secondary-foreground: var(--gray-950);
+    --secondary-pressed: var(--gray-500);
+    --muted: var(--gray-50);
+    --muted-foreground: var(--gray-600);
+    --destructive: var(--status-error-light-hc);
+    --destructive-foreground: var(--gray-50);
+    --border: var(--gray-500);
+    --input: var(--gray-500);
+    --status-success: var(--status-success-light-hc);
+    --status-error: var(--status-error-light-hc);
+    --status-warning: var(--status-warning-light-hc);
+    --status-info: var(--status-info-light-hc);
+    --border-subtle: var(--gray-600);
+    --border-strong: var(--gray-950);
+    --surface-border-color: var(--gray-700);
+    --surface-border-width: 1px;
+  }
+}
+
+::selection {
+  background: var(--selection-bg);
+}

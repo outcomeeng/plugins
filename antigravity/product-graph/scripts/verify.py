@@ -1,0 +1,1727 @@
+"""Verifier session launch dispatch and sealed verification-run drivers for Audit and Review."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import re
+import sys
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Final
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+
+
+def _load_sibling(stem: str) -> Any:
+    path = (_SCRIPTS_DIR / f"{stem}.py").resolve()
+    mod_name = f"_product_graph_{stem}"
+    cached = sys.modules.get(mod_name)
+    if cached is not None:
+        return cached
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load sibling module {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+if TYPE_CHECKING:
+    from launch import LaunchPrompt, assemble_launch_prompt
+    from runtime import (
+        CommandRunner,
+        RuntimeCommandError,
+        default_runner,
+        git_run,
+        write_payload_file,
+    )
+else:
+    _rt = _load_sibling("runtime")
+    CommandRunner = _rt.CommandRunner
+    RuntimeCommandError = _rt.RuntimeCommandError
+    default_runner = _rt.default_runner
+    git_run = _rt.git_run
+    write_payload_file = _rt.write_payload_file
+    _ln = _load_sibling("launch")
+    LaunchPrompt = _ln.LaunchPrompt
+    assemble_launch_prompt = _ln.assemble_launch_prompt
+
+PLUGIN_NAME: Final = "product-graph"
+PLUGIN_VERSION: Final = "0.1.0"
+VERIFIER_AGENT: Final = "verifier"
+SKILL_NAME: Final = "product-graph"
+
+NODE_SUFFIXES: Final[tuple[str, ...]] = (
+    ".product",
+    ".substrate",
+    ".capability",
+    ".domain",
+    ".interface",
+    ".surface",
+    ".variant",
+)
+ROLE_BUCKET_STEMS: Final[frozenset[str]] = frozenset(
+    {
+        "capabilities",
+        "domains",
+        "surfaces",
+        "substrates",
+        "interfaces",
+        "variants",
+        "utils",
+        "helpers",
+        "misc",
+        "common",
+    }
+)
+GENERATED_PATH_MARKERS: Final[tuple[str, ...]] = (
+    "dist/",
+    "build/",
+    "generated/",
+    ".generated.",
+    "-generated.",
+)
+
+_NODE_SEG_RE: Final = re.compile(
+    r"^(?P<index>[1-9][0-9](?:[.][0-9]{2})*)-(?P<slug>[a-z][a-z0-9]*(?:-[a-z0-9]+)*)[.](?P<kind>[a-z]+)$"
+)
+_DECISION_FILE_RE: Final = re.compile(
+    r"^(?P<index>[1-9][0-9](?:[.][0-9]{2})*)-(?P<slug>[a-z][a-z0-9]*(?:-[a-z0-9]+)*)[.](?P<kind>adr|pdr)[.]md$"
+)
+_HEADING_RE: Final = re.compile(r"^(?P<hashes>#{2,6})\s+(?P<title>.+?)\s*$")
+_ROW_RE: Final = re.compile(
+    r"^-\s+(?:\[(?P<lslug>[a-z0-9]+(?:-[a-z0-9]+)*)\]\((?P<link>[^)\s]+)\)|(?P<pslug>[a-z0-9]+(?:-[a-z0-9]+)*))\s*:\s*(?P<text>.+?)\s*$"
+)
+_INLINE_TAG_RE: Final = re.compile(
+    r"\[(?:test|eval|probe|audit|manual)\]", re.IGNORECASE
+)
+_TEMPORAL_VOICE_RE: Final = re.compile(
+    r"\b(?:previously|used to|was refactored|was migrated|migrated from|formerly|in PR #|TODO:)\b",
+    re.IGNORECASE,
+)
+_BARE_DECISION_RE: Final = re.compile(
+    r"(?<![/\w-])\d{2}-[a-z0-9-]+[.](?:adr|pdr)[.]md\b"
+)
+_MARKDOWN_LINK_RE: Final = re.compile(r"\[[^\]]+\]\((?P<target>[^)\s]+)\)")
+_PROSE_COUPLED_RE: Final = re.compile(
+    r"(?:[.]spec[.]md|read_text\(\).*spec|assert\s+True\b)",
+    re.IGNORECASE,
+)
+
+
+class VerificationError(RuntimeError):
+    """Raised when a verification precondition or run command fails."""
+
+    def __init__(
+        self, code: str, message: str, *, detail: dict[str, Any] | None = None
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.detail = dict(detail) if detail is not None else None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"code": self.code, "message": self.message}
+        if self.detail is not None:
+            payload["detail"] = dict(self.detail)
+        return payload
+
+
+@dataclass(frozen=True)
+class AuditAssertionRow:
+    """One parsed assertion row under a typed heading in a Node spec."""
+
+    slug: str
+    group_type: str
+    heading: str
+    text: str
+    link: str | None
+
+
+@dataclass(frozen=True)
+class AuditFindingInput:
+    """Structured finding to record through the verification run finding command."""
+
+    unit_id: str
+    rule: str
+    location: str
+    message: str
+    observed: str
+    expected: str
+    severity: str = "blocking"
+
+
+@dataclass(frozen=True)
+class ReviewFindingInput:
+    """Structured finding to record on a changeset review run."""
+
+    disposition: str
+    summary: str
+    body: str
+    path: str | None = None
+    issues_entry: dict[str, str] | None = None
+    base_ref_evidence: str | None = None
+
+
+@dataclass
+class RunDriverResult:
+    """Summary of one sealed verification run."""
+
+    run_token: str
+    verification_type: str
+    scope_type: str
+    scope: str
+    terminal_status: str
+    scope_units: list[str] = field(default_factory=list)
+    findings_count: int = 0
+    rendered: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "runToken": self.run_token,
+            "verificationType": self.verification_type,
+            "scopeType": self.scope_type,
+            "scope": self.scope,
+            "terminalStatus": self.terminal_status,
+            "scopeUnits": list(self.scope_units),
+            "findingsCount": self.findings_count,
+            "rendered": dict(self.rendered),
+        }
+
+
+def _producer_identity(invocation_role: str = "verifier") -> dict[str, str]:
+    return {
+        "producerKind": "agent",
+        "agentName": VERIFIER_AGENT,
+        "agentOwningPluginName": PLUGIN_NAME,
+        "skillName": SKILL_NAME,
+        "skillOwningPluginName": PLUGIN_NAME,
+        "invocationRole": invocation_role,
+    }
+
+
+def _producer_provenance() -> dict[str, str]:
+    return {
+        "agentOwningPluginVersion": PLUGIN_VERSION,
+        "skillOwningPluginVersion": PLUGIN_VERSION,
+    }
+
+
+def _parse_json_output(raw: str, label: str) -> dict[str, Any]:
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    for candidate in (raw.strip(), *(reversed(lines))):
+        if not candidate:
+            continue
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            continue
+    raise VerificationError(
+        "unusable_output",
+        f"{label} did not emit a JSON object: {raw.strip()[:200]}",
+    )
+
+
+def _exec_spx(
+    args: Sequence[str],
+    *,
+    repo: Path,
+    runner: CommandRunner,
+    label: str,
+) -> dict[str, Any]:
+    proc = runner(args, cwd=repo, check=False)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise VerificationError(
+            "spx_command_failed",
+            f"{label} failed (exit {proc.returncode}): {detail}",
+            detail={"command": list(args), "returncode": proc.returncode},
+        )
+    return _parse_json_output(proc.stdout, label)
+
+
+class VerificationRunDriver:
+    """Drives the four verification run commands using file payloads exclusively."""
+
+    def __init__(
+        self,
+        *,
+        repo: Path,
+        verification_type: str,
+        scope_type: str,
+        scope: str,
+        scratch_dir: Path,
+        runner: CommandRunner = default_runner,
+        change_ref: str | None = None,
+        verifier_id: str | None = None,
+    ) -> None:
+        self.repo = repo
+        self.verification_type = verification_type
+        self.scope_type = scope_type
+        self.scope = scope
+        self.scratch_dir = scratch_dir
+        self.runner = runner
+        self.change_ref = change_ref
+        self.verifier_id = verifier_id
+        self.run_token: str | None = None
+        self.scope_units: list[str] = []
+        self.findings_count = 0
+        self._seq = 0
+
+    def _next_file(self, stem: str) -> str:
+        self._seq += 1
+        return f"{stem}-{self._seq}.json"
+
+    def start(
+        self,
+        input_payload: Mapping[str, Any],
+        *,
+        expectations: Mapping[str, Any] | None = None,
+    ) -> str:
+        input_path = write_payload_file(
+            self.scratch_dir,
+            self._next_file("start-input"),
+            input_payload,
+        )
+        args = [
+            "spx",
+            "verification",
+            "run",
+            "start",
+            "--verification-type",
+            self.verification_type,
+            "--scope-type",
+            self.scope_type,
+            "--scope",
+            self.scope,
+            "--input",
+            str(input_path),
+        ]
+        if self.change_ref:
+            args.extend(["--change", self.change_ref])
+        if self.verifier_id:
+            args.extend(["--verifier", self.verifier_id])
+        if expectations is not None:
+            exp_path = write_payload_file(
+                self.scratch_dir,
+                self._next_file("start-expectations"),
+                expectations,
+            )
+            args.extend(["--expectations", str(exp_path)])
+
+        started = _exec_spx(
+            args,
+            repo=self.repo,
+            runner=self.runner,
+            label="verification run start",
+        )
+        token = started.get("runToken")
+        if not isinstance(token, str) or not token.strip():
+            raise VerificationError(
+                "missing_run_token",
+                "verification run start returned no runToken",
+            )
+        self.run_token = token
+        return token
+
+    def add_scope(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        unit_label: str,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        if self.run_token is None:
+            raise VerificationError(
+                "run_not_started", "start must be called before scope add"
+            )
+        payload_path = write_payload_file(
+            self.scratch_dir,
+            self._next_file("scope"),
+            payload,
+        )
+        args = [
+            "spx",
+            "verification",
+            "run",
+            "scope",
+            "add",
+            "--verification-type",
+            self.verification_type,
+            "--scope-type",
+            self.scope_type,
+            "--scope",
+            self.scope,
+            "--run",
+            self.run_token,
+            "--payload",
+            str(payload_path),
+        ]
+        if idempotency_key:
+            args.extend(["--idempotency-key", idempotency_key])
+        res = _exec_spx(
+            args,
+            repo=self.repo,
+            runner=self.runner,
+            label="verification run scope add",
+        )
+        self.scope_units.append(unit_label)
+        return res
+
+    def add_finding(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        if self.run_token is None:
+            raise VerificationError(
+                "run_not_started", "start must be called before finding add"
+            )
+        payload_path = write_payload_file(
+            self.scratch_dir,
+            self._next_file("finding"),
+            payload,
+        )
+        args = [
+            "spx",
+            "verification",
+            "run",
+            "finding",
+            "add",
+            "--verification-type",
+            self.verification_type,
+            "--scope-type",
+            self.scope_type,
+            "--scope",
+            self.scope,
+            "--run",
+            self.run_token,
+            "--payload",
+            str(payload_path),
+        ]
+        if idempotency_key:
+            args.extend(["--idempotency-key", idempotency_key])
+        res = _exec_spx(
+            args,
+            repo=self.repo,
+            runner=self.runner,
+            label="verification run finding add",
+        )
+        self.findings_count += 1
+        return res
+
+    def finish(
+        self,
+        terminal_status: str,
+        *,
+        terminal_metadata: Mapping[str, Any] | None = None,
+    ) -> RunDriverResult:
+        if self.run_token is None:
+            raise VerificationError(
+                "run_not_started", "start must be called before finish"
+            )
+        args = [
+            "spx",
+            "verification",
+            "run",
+            "finish",
+            "--verification-type",
+            self.verification_type,
+            "--scope-type",
+            self.scope_type,
+            "--scope",
+            self.scope,
+            "--run",
+            self.run_token,
+            "--terminal-status",
+            terminal_status,
+        ]
+        if terminal_metadata is not None:
+            meta_path = write_payload_file(
+                self.scratch_dir,
+                self._next_file("finish-meta"),
+                terminal_metadata,
+            )
+            args.extend(["--terminal-metadata", str(meta_path)])
+        _exec_spx(
+            args,
+            repo=self.repo,
+            runner=self.runner,
+            label="verification run finish",
+        )
+        rendered = _exec_spx(
+            [
+                "spx",
+                "verification",
+                "run",
+                "render",
+                "--verification-type",
+                self.verification_type,
+                "--scope-type",
+                self.scope_type,
+                "--scope",
+                self.scope,
+                "--run",
+                self.run_token,
+            ],
+            repo=self.repo,
+            runner=self.runner,
+            label="verification run render",
+        )
+        return RunDriverResult(
+            run_token=self.run_token,
+            verification_type=self.verification_type,
+            scope_type=self.scope_type,
+            scope=self.scope,
+            terminal_status=terminal_status,
+            scope_units=list(self.scope_units),
+            findings_count=self.findings_count,
+            rendered=rendered,
+        )
+
+
+def dispatch_verifier(
+    move: str,
+    target: str,
+    *,
+    commit: str,
+    repo: Path | None = None,
+    launcher_role: str | None = None,
+    verifier_session: str | None = None,
+    author_session: str | None = None,
+    query_name: str | None = None,
+    query_output: str | None = None,
+    change_context_script: Path | None = None,
+    earlier_artifacts: str | None = None,
+    earlier_verdicts: str | None = None,
+    fixer_instructions: str | None = None,
+    launcher_reasoning: str | None = None,
+    runner: CommandRunner = default_runner,
+) -> LaunchPrompt:
+    """Assemble an isolated Verifier launch prompt while rejecting Position/Author self-verification."""
+    if launcher_role is not None and launcher_role.strip().lower() in {
+        "position-inline",
+        "author-self",
+    }:
+        raise VerificationError(
+            "no_position_verifier",
+            "a Position holder or Author must never act as the Verifier of a Round",
+        )
+    if (
+        verifier_session is not None
+        and author_session is not None
+        and verifier_session.strip()
+        and verifier_session.strip() == author_session.strip()
+    ):
+        raise VerificationError(
+            "no_position_verifier",
+            "Verifier session must be distinct from the Round's Author session",
+        )
+    resolved_move = move.strip().lower()
+    if resolved_move not in {"audit", "review", "close"}:
+        raise VerificationError(
+            "invalid_move",
+            f"unsupported verifier move {move!r}; expected audit, review, or close",
+        )
+    try:
+        prompt: LaunchPrompt = assemble_launch_prompt(
+            "verifier",
+            target,
+            move=resolved_move,
+            repo=repo,
+            commit=commit,
+            earlier_artifacts=earlier_artifacts,
+            earlier_verdicts=earlier_verdicts,
+            fixer_instructions=fixer_instructions,
+            launcher_reasoning=launcher_reasoning,
+            query_name=query_name,
+            query_output=query_output,
+            change_context_script=change_context_script,
+            runner=runner,
+        )
+    except ValueError as exc:
+        raise VerificationError("verifier_isolation", str(exc)) from exc
+    return prompt
+
+
+def _git_show(repo: Path, commit: str, rel_path: str, *, runner: CommandRunner) -> str:
+    try:
+        return git_run(["show", f"{commit}:{rel_path}"], repo=repo, runner=runner)
+    except RuntimeCommandError as exc:
+        raise VerificationError(
+            "missing_subject",
+            f"cannot read {rel_path} at commit {commit}: {exc}",
+        ) from exc
+
+
+def _git_show_optional(
+    repo: Path, commit: str, rel_path: str, *, runner: CommandRunner
+) -> str | None:
+    try:
+        return git_run(["show", f"{commit}:{rel_path}"], repo=repo, runner=runner)
+    except RuntimeCommandError:
+        return None
+
+
+def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}, text
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            meta: dict[str, str] = {}
+            for raw in lines[1:idx]:
+                stripped = raw.split("#", 1)[0].strip()
+                if ":" in stripped:
+                    k, v = stripped.split(":", 1)
+                    meta[k.strip()] = v.strip().strip("'\"")
+            return meta, "\n".join(lines[idx + 1 :])
+    return {}, text
+
+
+def _resolve_node_spec_path(node_or_spec: str) -> tuple[str, str]:
+    clean = node_or_spec.rstrip("/")
+    if clean.endswith(".spec.md"):
+        return str(Path(clean).parent.as_posix()), clean
+    last = Path(clean).name
+    match = _NODE_SEG_RE.match(last)
+    if match:
+        slug = match.group("slug")
+        return clean, f"{clean}/{slug}.spec.md"
+    raise VerificationError(
+        "invalid_node_path",
+        f"cannot resolve spec path from {node_or_spec!r}",
+    )
+
+
+def parse_spec_assertions(spec_text: str) -> list[AuditAssertionRow]:
+    """Parse typed assertion rows from a Node spec body."""
+    _, body = _parse_frontmatter(spec_text)
+    rows: list[AuditAssertionRow] = []
+    current_group = ""
+    current_heading = ""
+    for line in body.splitlines():
+        h_match = _HEADING_RE.match(line)
+        if h_match:
+            title = h_match.group("title")
+            current_heading = title
+            if title.startswith("Audit"):
+                current_group = "Audit"
+            elif title.startswith("Test."):
+                current_group = title.split(":", 1)[0].strip()
+            elif title.startswith("Evaluate"):
+                current_group = "Evaluate"
+            elif title.startswith("Probe"):
+                current_group = "Probe"
+            else:
+                current_group = ""
+            continue
+        if not current_group:
+            continue
+        r_match = _ROW_RE.match(line)
+        if r_match:
+            slug = r_match.group("lslug") or r_match.group("pslug")
+            if slug:
+                rows.append(
+                    AuditAssertionRow(
+                        slug=slug,
+                        group_type=current_group,
+                        heading=current_heading,
+                        text=r_match.group("text"),
+                        link=r_match.group("link"),
+                    )
+                )
+    return rows
+
+
+def _audit_scope_payload(
+    *,
+    unit_id: str,
+    subject: str,
+    audit_class: str,
+    audit_kind: str,
+    partition: str,
+    concern: str,
+    parent_unit_id: str | None = None,
+    judged_paths: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "unitId": unit_id,
+        "subject": subject,
+        "auditClass": audit_class,
+        "auditKind": audit_kind,
+        "coverageRequirement": "required",
+        "coverageStatus": "audited",
+        "priorContext": {
+            "changedFilePartition": partition,
+            "concernPartition": concern,
+        },
+        "expectedProducer": _producer_identity(),
+        "recordedByRunDriver": _producer_identity(),
+        "producerProvenance": _producer_provenance(),
+    }
+    if parent_unit_id is not None:
+        payload["parentUnitId"] = parent_unit_id
+    if judged_paths:
+        payload["judgedPaths"] = list(judged_paths)
+    return payload
+
+
+def _audit_finding_payload(finding: AuditFindingInput) -> dict[str, Any]:
+    return {
+        "unitId": finding.unit_id,
+        "rule": finding.rule,
+        "location": finding.location,
+        "message": finding.message,
+        "severity": finding.severity,
+        "producerIdentity": _producer_identity(),
+        "producerProvenance": _producer_provenance(),
+        "evidence": {
+            "observed": finding.observed,
+            "expected": finding.expected,
+        },
+    }
+
+
+AssertionJudge = Callable[[AuditAssertionRow, str], list[AuditFindingInput]]
+
+
+def audit_assertions(
+    repo: Path,
+    node_or_spec: str,
+    *,
+    commit: str,
+    scratch_dir: Path | None = None,
+    judge: AssertionJudge | None = None,
+    runner: CommandRunner = default_runner,
+    change_ref: str | None = None,
+) -> dict[str, Any]:
+    """Audit each Audit row of a Node spec (read-only) and seal one verification run."""
+    node_dir, spec_rel = _resolve_node_spec_path(node_or_spec)
+    spec_text = _git_show(repo, commit, spec_rel, runner=runner)
+    rows = parse_spec_assertions(spec_text)
+    audit_rows = [row for row in rows if row.group_type == "Audit"]
+    skipped_non_audit = [row.slug for row in rows if row.group_type != "Audit"]
+
+    def _run_in(work_dir: Path) -> dict[str, Any]:
+        driver = VerificationRunDriver(
+            repo=repo,
+            verification_type="audit",
+            scope_type="file",
+            scope=spec_rel,
+            scratch_dir=work_dir,
+            runner=runner,
+            change_ref=change_ref,
+            verifier_id=f"agent:{VERIFIER_AGENT}",
+        )
+        driver.start(
+            {
+                "commit": commit,
+                "path": spec_rel,
+                "node": node_dir,
+                "auditKind": "spec",
+                "sha256": hashlib.sha256(spec_text.encode("utf-8")).hexdigest(),
+            }
+        )
+        root_unit = f"spec:{spec_rel}@{commit}"
+        driver.add_scope(
+            _audit_scope_payload(
+                unit_id=root_unit,
+                subject=spec_rel,
+                audit_class="spec",
+                audit_kind="spec",
+                partition=spec_rel,
+                concern="audit-assertions",
+                judged_paths=[spec_rel],
+            ),
+            unit_label=root_unit,
+            idempotency_key=f"scope-root-{commit}",
+        )
+        for row in audit_rows:
+            child_unit = f"assertion:{spec_rel}#{row.slug}@{commit}"
+            driver.add_scope(
+                _audit_scope_payload(
+                    unit_id=child_unit,
+                    parent_unit_id=root_unit,
+                    subject=f"{spec_rel}#{row.slug}",
+                    audit_class="spec",
+                    audit_kind="spec",
+                    partition=spec_rel,
+                    concern=row.slug,
+                ),
+                unit_label=child_unit,
+                idempotency_key=f"scope-{row.slug}-{commit}",
+            )
+            row_findings: list[AuditFindingInput] = []
+            if judge is not None:
+                row_findings = judge(row, spec_text)
+            else:
+                if row.link is not None:
+                    row_findings.append(
+                        AuditFindingInput(
+                            unit_id=child_unit,
+                            rule="audit-unlinked",
+                            location=f"{spec_rel}#{row.slug}",
+                            message="Audit assertion row must not carry an artifact link",
+                            observed=f"linked to {row.link}",
+                            expected="plain unlinked Audit slug",
+                        )
+                    )
+                if _INLINE_TAG_RE.search(row.text):
+                    row_findings.append(
+                        AuditFindingInput(
+                            unit_id=child_unit,
+                            rule="no-inline-tag",
+                            location=f"{spec_rel}#{row.slug}",
+                            message="Audit assertion row carries an inline verification tag",
+                            observed=row.text,
+                            expected="untagged Audit assertion row",
+                        )
+                    )
+            for idx, finding in enumerate(row_findings, start=1):
+                driver.add_finding(
+                    _audit_finding_payload(finding),
+                    idempotency_key=f"finding-{row.slug}-{idx}-{commit}",
+                )
+
+        terminal = "approved" if driver.findings_count == 0 else "rejected"
+        sealed = driver.finish(terminal)
+        return {
+            **sealed.to_dict(),
+            "auditedAssertions": [row.slug for row in audit_rows],
+            "skippedNonAudit": skipped_non_audit,
+        }
+
+    if scratch_dir is not None:
+        return _run_in(scratch_dir)
+    with tempfile.TemporaryDirectory(prefix="pg-audit-assertions-") as tmp:
+        return _run_in(Path(tmp))
+
+
+def _audit_linked_evidence_kind(
+    *,
+    repo: Path,
+    node_dir: str,
+    spec_rel: str,
+    commit: str,
+    audit_kind: str,
+    linked_paths: Sequence[str],
+    scratch_dir: Path,
+    runner: CommandRunner,
+    change_ref: str | None,
+) -> dict[str, Any]:
+    driver = VerificationRunDriver(
+        repo=repo,
+        verification_type="audit",
+        scope_type="file",
+        scope=spec_rel,
+        scratch_dir=scratch_dir,
+        runner=runner,
+        change_ref=change_ref,
+        verifier_id=f"agent:{VERIFIER_AGENT}",
+    )
+    driver.start(
+        {
+            "commit": commit,
+            "path": spec_rel,
+            "node": node_dir,
+            "auditKind": audit_kind,
+            "linkedPaths": list(linked_paths),
+        }
+    )
+    root_unit = f"evidence:{audit_kind}:{spec_rel}@{commit}"
+    driver.add_scope(
+        _audit_scope_payload(
+            unit_id=root_unit,
+            subject=spec_rel,
+            audit_class="implementation",
+            audit_kind=audit_kind,
+            partition=spec_rel,
+            concern=audit_kind,
+            judged_paths=[spec_rel, *linked_paths],
+        ),
+        unit_label=root_unit,
+        idempotency_key=f"scope-root-{audit_kind}-{commit}",
+    )
+    for rel_path in linked_paths:
+        child_unit = f"evidence:{audit_kind}:{rel_path}@{commit}"
+        driver.add_scope(
+            _audit_scope_payload(
+                unit_id=child_unit,
+                parent_unit_id=root_unit,
+                subject=rel_path,
+                audit_class="implementation",
+                audit_kind=audit_kind,
+                partition=rel_path,
+                concern=audit_kind,
+                judged_paths=[rel_path],
+            ),
+            unit_label=child_unit,
+            idempotency_key=f"scope-{audit_kind}-{rel_path}-{commit}",
+        )
+        content = _git_show_optional(repo, commit, rel_path, runner=runner)
+        if content is None:
+            driver.add_finding(
+                _audit_finding_payload(
+                    AuditFindingInput(
+                        unit_id=child_unit,
+                        rule="missing-evidence",
+                        location=rel_path,
+                        message=f"linked {audit_kind} artifact does not exist at {commit}",
+                        observed="missing file",
+                        expected=f"committed {audit_kind} file at {rel_path}",
+                    )
+                ),
+                idempotency_key=f"finding-missing-{rel_path}-{commit}",
+            )
+            continue
+        if audit_kind == "tests" and _PROSE_COUPLED_RE.search(content):
+            driver.add_finding(
+                _audit_finding_payload(
+                    AuditFindingInput(
+                        unit_id=child_unit,
+                        rule="prose-coupled-test",
+                        location=rel_path,
+                        message="test reads spec prose or uses a tautological assertion instead of exercising governed behavior",
+                        observed="spec prose read or tautological assert in test source",
+                        expected="behavior-coupled test exercising implementation contract",
+                    )
+                ),
+                idempotency_key=f"finding-prose-{rel_path}-{commit}",
+            )
+        if audit_kind == "eval-evidence" and "threshold" not in content.lower():
+            driver.add_finding(
+                _audit_finding_payload(
+                    AuditFindingInput(
+                        unit_id=child_unit,
+                        rule="eval-threshold-missing",
+                        location=rel_path,
+                        message="eval definition omits an explicit threshold",
+                        observed="no threshold field in eval definition",
+                        expected="explicit threshold defining pass criterion",
+                    )
+                ),
+                idempotency_key=f"finding-eval-threshold-{rel_path}-{commit}",
+            )
+
+    terminal = "approved" if driver.findings_count == 0 else "rejected"
+    return driver.finish(terminal).to_dict()
+
+
+def audit_evidence(
+    repo: Path,
+    node_or_spec: str,
+    *,
+    commit: str,
+    scratch_dir: Path | None = None,
+    runner: CommandRunner = default_runner,
+    change_ref: str | None = None,
+) -> dict[str, Any]:
+    """Audit linked test and eval Evidence of an Implementation-Malleable Node (read-only)."""
+    node_dir, spec_rel = _resolve_node_spec_path(node_or_spec)
+    spec_text = _git_show(repo, commit, spec_rel, runner=runner)
+    frontmatter, _ = _parse_frontmatter(spec_text)
+    malleability = frontmatter.get("malleability", "implementation")
+    if malleability != "implementation":
+        raise VerificationError(
+            "malleability_ineligible",
+            f"evidence audit applies only to implementation-malleable Nodes; {node_dir} is {malleability!r}",
+            detail={"node": node_dir, "malleability": malleability},
+        )
+
+    rows = parse_spec_assertions(spec_text)
+    test_paths: list[str] = []
+    eval_paths: list[str] = []
+    for row in rows:
+        if not row.link:
+            continue
+        resolved = (
+            f"{node_dir}/{row.link}" if not row.link.startswith("spx/") else row.link
+        )
+        if row.group_type.startswith("Test.") and resolved not in test_paths:
+            test_paths.append(resolved)
+        elif row.group_type == "Evaluate" and resolved not in eval_paths:
+            eval_paths.append(resolved)
+
+    def _run_in(work_dir: Path) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "node": node_dir,
+            "malleability": malleability,
+            "testRun": None,
+            "evalRun": None,
+        }
+        if test_paths:
+            result["testRun"] = _audit_linked_evidence_kind(
+                repo=repo,
+                node_dir=node_dir,
+                spec_rel=spec_rel,
+                commit=commit,
+                audit_kind="tests",
+                linked_paths=test_paths,
+                scratch_dir=work_dir / "test-run",
+                runner=runner,
+                change_ref=change_ref,
+            )
+        if eval_paths:
+            result["evalRun"] = _audit_linked_evidence_kind(
+                repo=repo,
+                node_dir=node_dir,
+                spec_rel=spec_rel,
+                commit=commit,
+                audit_kind="eval-evidence",
+                linked_paths=eval_paths,
+                scratch_dir=work_dir / "eval-run",
+                runner=runner,
+                change_ref=change_ref,
+            )
+        return result
+
+    if scratch_dir is not None:
+        return _run_in(scratch_dir)
+    with tempfile.TemporaryDirectory(prefix="pg-audit-evidence-") as tmp:
+        return _run_in(Path(tmp))
+
+
+def _check_decision_record(
+    repo: Path,
+    record_rel: str,
+    commit: str,
+    text: str,
+    *,
+    authority_approved: bool,
+    runner: CommandRunner,
+) -> list[tuple[str, str, str, str, str]]:
+    """Return list of (rule, location, message, observed, expected) for a whole pinned Decision Record."""
+    findings: list[tuple[str, str, str, str, str]] = []
+    path_obj = Path(record_rel)
+    file_match = _DECISION_FILE_RE.match(path_obj.name)
+    if file_match is None:
+        findings.append(
+            (
+                "decision-placement",
+                record_rel,
+                "Decision Record filename must match <NN>-<slug>.adr.md or <NN>-<slug>.pdr.md",
+                path_obj.name,
+                "<NN>-<slug>.adr.md or <NN>-<slug>.pdr.md",
+            )
+        )
+        return findings
+
+    kind = file_match.group("kind")
+    parent_name = path_obj.parent.name
+    if not any(parent_name.endswith(s) for s in NODE_SUFFIXES if s != ".product"):
+        findings.append(
+            (
+                "decision-placement",
+                record_rel,
+                "Decision Record must stand inside an output Node directory, never at product root",
+                str(path_obj.parent.as_posix()),
+                "an indexed output Node directory",
+            )
+        )
+
+    if not authority_approved:
+        findings.append(
+            (
+                "decision-authority",
+                record_rel,
+                f"recorder lacks required authority for {kind.upper()}",
+                "authority_approved=false",
+                "Operator authority (or delegated ADR authority)",
+            )
+        )
+
+    lines = text.splitlines()
+    has_governs = any(line.startswith("GOVERNS ") for line in lines)
+    has_can_rely = any(line.startswith("CAN RELY ON ") for line in lines)
+    has_constrains = any(line.startswith("CONSTRAINS ") for line in lines)
+    has_to = any(line.startswith("TO ") for line in lines)
+    has_so_that = any(line.startswith("SO THAT ") for line in lines)
+
+    if kind == "pdr":
+        if has_constrains or has_to:
+            findings.append(
+                (
+                    "type-content-fit",
+                    record_rel,
+                    "PDR carries ADR CONSTRAINS/TO form instead of product guarantee form",
+                    "CONSTRAINS/TO in .pdr.md",
+                    "GOVERNS / SO THAT / CAN RELY ON",
+                )
+            )
+        if not (has_governs and has_so_that and has_can_rely):
+            findings.append(
+                (
+                    "opening-form",
+                    record_rel,
+                    "PDR opening must hold GOVERNS, SO THAT, and CAN RELY ON lines",
+                    "incomplete PDR opening",
+                    "GOVERNS, SO THAT, and CAN RELY ON",
+                )
+            )
+    else:
+        if has_governs or has_can_rely:
+            findings.append(
+                (
+                    "type-content-fit",
+                    record_rel,
+                    "ADR carries PDR GOVERNS/CAN RELY ON form instead of architecture constraint form",
+                    "GOVERNS/CAN RELY ON in .adr.md",
+                    "CONSTRAINS / TO / SO THAT",
+                )
+            )
+        if not (has_constrains and has_to and has_so_that):
+            findings.append(
+                (
+                    "opening-form",
+                    record_rel,
+                    "ADR opening must hold CONSTRAINS, TO, and SO THAT lines",
+                    "incomplete ADR opening",
+                    "CONSTRAINS, TO, and SO THAT",
+                )
+            )
+
+    if _TEMPORAL_VOICE_RE.search(text):
+        findings.append(
+            (
+                "atemporal-voice",
+                record_rel,
+                "Decision Record narrates history or temporary state instead of atemporal present tense",
+                "temporal phrase detected",
+                "atemporal present-tense rules only",
+            )
+        )
+
+    if "## Verification" not in text:
+        findings.append(
+            (
+                "rule-form",
+                record_rel,
+                "Decision Record lacks a ## Verification section",
+                "missing ## Verification",
+                "## Verification with typed rule groups",
+            )
+        )
+
+    if _INLINE_TAG_RE.search(text):
+        findings.append(
+            (
+                "rule-form",
+                record_rel,
+                "Decision Record carries an inline verification tag",
+                "inline tag detected",
+                "untagged slugged rules under typed headings",
+            )
+        )
+
+    if _BARE_DECISION_RE.search(text):
+        findings.append(
+            (
+                "rule-form",
+                record_rel,
+                "Decision Record cites a bare decision filename instead of a tree-absolute link",
+                "bare decision filename",
+                "tree-absolute Markdown link",
+            )
+        )
+
+    for link_match in _MARKDOWN_LINK_RE.finditer(text):
+        raw_target = link_match.group("target")
+        if raw_target.startswith(("http://", "https://", "#")):
+            continue
+        target_path = raw_target.split("#", 1)[0]
+        if (
+            target_path
+            and _git_show_optional(repo, commit, target_path, runner=runner) is None
+        ):
+            findings.append(
+                (
+                    "ancestor-consistency",
+                    record_rel,
+                    f"Decision Record links missing target {target_path!r} at commit {commit}",
+                    f"missing link target {target_path}",
+                    "resolvable committed target",
+                )
+            )
+
+    cur_index = tuple(int(p) for p in file_match.group("index").split("."))
+    try:
+        tree_files = git_run(
+            [
+                "ls-tree",
+                "-r",
+                "--name-only",
+                commit,
+                "--",
+                str(path_obj.parent.as_posix()),
+            ],
+            repo=repo,
+            runner=runner,
+        ).splitlines()
+    except RuntimeCommandError:
+        tree_files = []
+
+    ancestor_nevers: list[tuple[str, str]] = []
+    for candidate in tree_files:
+        cand_path = Path(candidate.strip())
+        if cand_path.parent != path_obj.parent or cand_path.name == path_obj.name:
+            continue
+        c_match = _DECISION_FILE_RE.match(cand_path.name)
+        if c_match is None:
+            continue
+        cand_index = tuple(int(p) for p in c_match.group("index").split("."))
+        if cand_index >= cur_index:
+            continue
+        anc_text = (
+            _git_show_optional(repo, commit, candidate.strip(), runner=runner) or ""
+        )
+        for line in anc_text.splitlines():
+            r_match = _ROW_RE.match(line)
+            if r_match and r_match.group("text").startswith("NEVER:"):
+                slug = r_match.group("lslug") or r_match.group("pslug") or ""
+                ancestor_nevers.append((candidate.strip(), slug))
+
+    for anc_file, anc_slug in ancestor_nevers:
+        if anc_slug and f"overrides {anc_slug}" in text.lower():
+            findings.append(
+                (
+                    "ancestor-consistency",
+                    record_rel,
+                    f"Decision Record contradicts ancestor rule {anc_file}#{anc_slug}",
+                    f"overrides {anc_slug}",
+                    "consistent with all lower-Index ancestor Decision Records",
+                )
+            )
+
+    return findings
+
+
+def audit_decision(
+    repo: Path,
+    record_rel: str,
+    *,
+    commit: str,
+    scratch_dir: Path | None = None,
+    authority_approved: bool = True,
+    runner: CommandRunner = default_runner,
+    change_ref: str | None = None,
+) -> dict[str, Any]:
+    """Audit one whole pinned Decision Record (PDR or ADR) and seal one verification run."""
+    text = _git_show(repo, commit, record_rel, runner=runner)
+    kind = "pdr" if record_rel.endswith(".pdr.md") else "adr"
+
+    def _run_in(work_dir: Path) -> dict[str, Any]:
+        driver = VerificationRunDriver(
+            repo=repo,
+            verification_type="audit",
+            scope_type="file",
+            scope=record_rel,
+            scratch_dir=work_dir,
+            runner=runner,
+            change_ref=change_ref,
+            verifier_id=f"agent:{VERIFIER_AGENT}",
+        )
+        driver.start(
+            {
+                "commit": commit,
+                "path": record_rel,
+                "auditKind": kind,
+                "wholeRecordPin": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            }
+        )
+        root_unit = f"decision:{record_rel}@{commit}"
+        driver.add_scope(
+            _audit_scope_payload(
+                unit_id=root_unit,
+                subject=record_rel,
+                audit_class="spec",
+                audit_kind=kind,
+                partition=record_rel,
+                concern="whole-record-decision-audit",
+                judged_paths=[record_rel],
+            ),
+            unit_label=root_unit,
+            idempotency_key=f"scope-decision-{commit}",
+        )
+        raw_findings = _check_decision_record(
+            repo,
+            record_rel,
+            commit,
+            text,
+            authority_approved=authority_approved,
+            runner=runner,
+        )
+        for idx, (rule, loc, msg, obs, exp) in enumerate(raw_findings, start=1):
+            driver.add_finding(
+                _audit_finding_payload(
+                    AuditFindingInput(
+                        unit_id=root_unit,
+                        rule=rule,
+                        location=loc,
+                        message=msg,
+                        observed=obs,
+                        expected=exp,
+                    )
+                ),
+                idempotency_key=f"finding-decision-{idx}-{commit}",
+            )
+        terminal = "approved" if driver.findings_count == 0 else "rejected"
+        return driver.finish(terminal).to_dict()
+
+    if scratch_dir is not None:
+        return _run_in(scratch_dir)
+    with tempfile.TemporaryDirectory(prefix="pg-audit-decision-") as tmp:
+        return _run_in(Path(tmp))
+
+
+def _parse_scope_range(scope: str) -> tuple[str, str]:
+    if ".." not in scope:
+        raise VerificationError(
+            "invalid_scope",
+            f"changeset scope must be <base>..<head>, got {scope!r}",
+        )
+    base_ref, head_ref = scope.split("..", 1)
+    if not base_ref.strip() or not head_ref.strip():
+        raise VerificationError(
+            "invalid_scope",
+            f"changeset scope must name both base and head: {scope!r}",
+        )
+    return base_ref.strip(), head_ref.strip()
+
+
+def _owning_node_dir(rel_path: str) -> str | None:
+    parts = Path(rel_path).parts
+    if not parts or parts[0] != "spx":
+        return None
+    last_node = 0
+    for idx in range(1, len(parts)):
+        if any(parts[idx].endswith(s) for s in NODE_SUFFIXES):
+            last_node = idx
+        else:
+            break
+    if last_node == 0:
+        return None
+    return "/".join(parts[: last_node + 1])
+
+
+def review_run(
+    repo: Path,
+    scope: str,
+    *,
+    fetched_base_ref: str | None = None,
+    scratch_dir: Path | None = None,
+    standing_defects: Sequence[ReviewFindingInput] = (),
+    unread_override: Sequence[str] = (),
+    runner: CommandRunner = default_runner,
+    change_ref: str | None = None,
+) -> dict[str, Any]:
+    """Review a committed changeset, reject stale-base, read every changed file, and seal a review run."""
+    base_ref, head_ref = _parse_scope_range(scope)
+    try:
+        base_sha = git_run(["rev-parse", base_ref], repo=repo, runner=runner).strip()
+        head_sha = git_run(["rev-parse", head_ref], repo=repo, runner=runner).strip()
+    except RuntimeCommandError as exc:
+        raise VerificationError("invalid_scope", str(exc)) from exc
+
+    if fetched_base_ref is not None:
+        check_proc = runner(
+            ["git", "merge-base", "--is-ancestor", fetched_base_ref, head_sha],
+            cwd=repo,
+            check=False,
+        )
+        if check_proc.returncode != 0:
+            raise VerificationError(
+                "stale-base",
+                f"head {head_sha} is behind fetched base {fetched_base_ref!r}",
+                detail={
+                    "base": base_sha,
+                    "head": head_sha,
+                    "fetchedBase": fetched_base_ref,
+                },
+            )
+
+    diff_out = git_run(
+        ["diff", "--name-status", f"{base_sha}..{head_sha}"],
+        repo=repo,
+        runner=runner,
+    )
+    changed_entries: list[tuple[str, str]] = []
+    for line in diff_out.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        status_code = parts[0][0]
+        rel = parts[-1].strip()
+        changed_entries.append((status_code, rel))
+
+    unread_set = set(unread_override)
+    canonical_scope = f"{base_sha}..{head_sha}"
+
+    def _run_in(work_dir: Path) -> dict[str, Any]:
+        driver = VerificationRunDriver(
+            repo=repo,
+            verification_type="review",
+            scope_type="changeset",
+            scope=canonical_scope,
+            scratch_dir=work_dir,
+            runner=runner,
+            change_ref=change_ref,
+            verifier_id=f"agent:{VERIFIER_AGENT}",
+        )
+        driver.start(
+            {
+                "base": base_sha,
+                "head": head_sha,
+                "changedFiles": [rel for _, rel in changed_entries],
+            }
+        )
+
+        read_files: list[str] = []
+        blocking_count = 0
+        filed_count = 0
+
+        for idx, (status_code, rel) in enumerate(changed_entries, start=1):
+            is_deleted = status_code == "D"
+            file_findings: list[ReviewFindingInput] = []
+            if not is_deleted:
+                if rel in unread_set:
+                    raise VerificationError(
+                        "unread_file",
+                        f"cannot approve review while changed authored file {rel!r} remains unread",
+                        detail={"unread": rel},
+                    )
+                content = _git_show(repo, head_sha, rel, runner=runner)
+                read_files.append(rel)
+
+                if rel.endswith(".spec.md"):
+                    node_dir = _owning_node_dir(rel)
+                    if node_dir:
+                        stem_match = _NODE_SEG_RE.match(Path(node_dir).name)
+                        if stem_match and stem_match.group("slug") in ROLE_BUCKET_STEMS:
+                            file_findings.append(
+                                ReviewFindingInput(
+                                    disposition="BLOCKING",
+                                    summary=f"Role-bucket Node stem {stem_match.group('slug')!r} fails semantic density",
+                                    body=f"Node {node_dir} uses role-bucket stem {stem_match.group('slug')!r}.",
+                                    path=rel,
+                                )
+                            )
+                    if _INLINE_TAG_RE.search(content):
+                        file_findings.append(
+                            ReviewFindingInput(
+                                disposition="BLOCKING",
+                                summary="Spec contains forbidden inline verification tag",
+                                body=f"{rel} carries an inline tag instead of typed group headings.",
+                                path=rel,
+                            )
+                        )
+
+            scope_payload: dict[str, Any] = {
+                "path": rel,
+                "commit": base_sha if is_deleted else head_sha,
+                "side": "LEFT" if is_deleted else "RIGHT",
+                "coverageState": "finding" if file_findings else "clean",
+            }
+            if is_deleted:
+                scope_payload["judgedDeletions"] = [rel]
+            else:
+                scope_payload["judgedPaths"] = [rel]
+            driver.add_scope(
+                scope_payload,
+                unit_label=rel,
+                idempotency_key=f"review-scope-{idx}-{head_sha}",
+            )
+
+            for f_idx, item in enumerate(file_findings, start=1):
+                finding_payload: dict[str, Any] = {
+                    "originalCommit": head_sha,
+                    "body": item.body,
+                    "finding": {
+                        "disposition": item.disposition,
+                        "summary": item.summary,
+                    },
+                }
+                if item.path:
+                    finding_payload["path"] = item.path
+                    finding_payload["side"] = "RIGHT"
+                    finding_payload["line"] = 1
+                    finding_payload["diffHunk"] = "@@ -1,1 +1,1 @@"
+                driver.add_finding(
+                    finding_payload,
+                    idempotency_key=f"review-finding-{idx}-{f_idx}-{head_sha}",
+                )
+                if item.disposition == "BLOCKING":
+                    blocking_count += 1
+
+        for s_idx, standing in enumerate(standing_defects, start=1):
+            filed_payload: dict[str, Any] = {
+                "originalCommit": head_sha,
+                "body": standing.body,
+                "finding": {
+                    "disposition": "FILED",
+                    "summary": standing.summary,
+                    "issuesEntry": standing.issues_entry
+                    or {"path": "spx/ISSUES.md", "heading": standing.summary},
+                    "baseRefEvidence": standing.base_ref_evidence
+                    or f"standing defect observed on base {base_sha}",
+                },
+            }
+            driver.add_finding(
+                filed_payload,
+                idempotency_key=f"review-filed-{s_idx}-{head_sha}",
+            )
+            filed_count += 1
+
+        terminal = "approved" if blocking_count == 0 else "rejected"
+        sealed = driver.finish(terminal)
+        return {
+            **sealed.to_dict(),
+            "readFiles": read_files,
+            "blockingFindings": blocking_count,
+            "filedStandingDefects": filed_count,
+        }
+
+    if scratch_dir is not None:
+        return _run_in(scratch_dir)
+    with tempfile.TemporaryDirectory(prefix="pg-review-run-") as tmp:
+        return _run_in(Path(tmp))
+
+
+def _is_generated_candidate(rel_path: str) -> bool:
+    return any(marker in rel_path for marker in GENERATED_PATH_MARKERS)
+
+
+def _cluster_key_for_path(rel_path: str) -> tuple[tuple[int, ...], str]:
+    parts = Path(rel_path).parts
+    if len(parts) >= 2 and parts[0] == "spx":
+        m = _NODE_SEG_RE.match(parts[1])
+        if m:
+            idx = tuple(int(p) for p in m.group("index").split("."))
+            return (idx, f"spx/{parts[1]}")
+    if len(parts) >= 3 and parts[0] == "src" and parts[1] == "plugins":
+        return ((900,), f"src/plugins/{parts[2]}")
+    return ((999,), parts[0] if parts else rel_path)
+
+
+def review_coherence(
+    repo: Path,
+    scope: str,
+    *,
+    declared_generators: Mapping[str, str] | None = None,
+    verification_evidence_complete: bool = True,
+    runner: CommandRunner = default_runner,
+) -> dict[str, Any]:
+    """Judge whether a committed changeset is one coherent review unit, needs splitting, or is unknown."""
+    base_ref, head_ref = _parse_scope_range(scope)
+    base_sha = git_run(["rev-parse", base_ref], repo=repo, runner=runner).strip()
+    head_sha = git_run(["rev-parse", head_ref], repo=repo, runner=runner).strip()
+    diff_out = git_run(
+        ["diff", "--name-only", f"{base_sha}..{head_sha}"],
+        repo=repo,
+        runner=runner,
+    )
+    changed_paths = [line.strip() for line in diff_out.splitlines() if line.strip()]
+    generators = dict(declared_generators or {})
+
+    unattributed_generated: list[str] = []
+    clusters: dict[str, tuple[tuple[int, ...], list[str]]] = {}
+
+    for rel in changed_paths:
+        if rel in generators:
+            source_path = generators[rel]
+            sort_key, cluster_name = _cluster_key_for_path(source_path)
+            entry = clusters.setdefault(cluster_name, (sort_key, []))
+            entry[1].append(rel)
+            continue
+        if _is_generated_candidate(rel):
+            unattributed_generated.append(rel)
+            continue
+        sort_key, cluster_name = _cluster_key_for_path(rel)
+        entry = clusters.setdefault(cluster_name, (sort_key, []))
+        entry[1].append(rel)
+
+    if unattributed_generated or not verification_evidence_complete:
+        reasons: list[str] = []
+        if unattributed_generated:
+            reasons.append(
+                f"unattributed generated artifacts without declared build source: {unattributed_generated}"
+            )
+        if not verification_evidence_complete:
+            reasons.append("required verification evidence is missing or incomplete")
+        return {
+            "verdict": "UNKNOWN",
+            "scope": f"{base_sha}..{head_sha}",
+            "reasons": reasons,
+            "unattributedGenerated": unattributed_generated,
+        }
+
+    ordered_clusters = sorted(
+        clusters.items(),
+        key=lambda item: (item[1][0], item[0]),
+    )
+    if len(ordered_clusters) <= 1:
+        return {
+            "verdict": "APPROVED",
+            "scope": f"{base_sha}..{head_sha}",
+            "clusters": [
+                {"cluster": name, "files": sorted(files)}
+                for name, (_, files) in ordered_clusters
+            ],
+        }
+
+    return {
+        "verdict": "REJECTED",
+        "scope": f"{base_sha}..{head_sha}",
+        "splitSequence": [
+            {"order": idx, "cluster": name, "files": sorted(files)}
+            for idx, (name, (_, files)) in enumerate(ordered_clusters, start=1)
+        ],
+    }
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    runner: CommandRunner = default_runner,
+) -> int:
+    """Command-line entry point for Verifier launch dispatch, Audit, and Review moves."""
+    parser = argparse.ArgumentParser(
+        prog="verify.py",
+        description="Dispatch isolated Verifier sessions and run sealed Audit and Review workflows.",
+    )
+    sub = parser.add_subparsers(dest="group", required=True)
+
+    disp = sub.add_parser(
+        "dispatch", help="Assemble an isolated Verifier launch prompt."
+    )
+    disp.add_argument("move", choices=("audit", "review", "close"))
+    disp.add_argument("target")
+    disp.add_argument("--commit", required=True)
+    disp.add_argument("--repo", type=Path, default=None)
+    disp.add_argument("--query", default=None)
+    disp.add_argument("--query-output-file", type=Path, default=None)
+    disp.add_argument("--verifier-session", default=None)
+    disp.add_argument("--author-session", default=None)
+    disp.add_argument("--format", choices=("text", "json"), default="text")
+
+    aud = sub.add_parser("audit", help="Run read-only Audit workflows.")
+    aud_sub = aud.add_subparsers(dest="verb", required=True)
+    for verb in ("assertions", "evidence", "decision"):
+        p = aud_sub.add_parser(verb)
+        p.add_argument("target")
+        p.add_argument("--repo", type=Path, required=True)
+        p.add_argument("--commit", required=True)
+        p.add_argument("--scratch-dir", type=Path, default=None)
+        p.add_argument("--change", default=None)
+
+    rev = sub.add_parser("review", help="Run Changeset Review and coherence workflows.")
+    rev_sub = rev.add_subparsers(dest="verb", required=True)
+    rr = rev_sub.add_parser("run")
+    rr.add_argument("scope")
+    rr.add_argument("--repo", type=Path, required=True)
+    rr.add_argument("--fetched-base", default=None)
+    rr.add_argument("--scratch-dir", type=Path, default=None)
+    rr.add_argument("--change", default=None)
+
+    rc = rev_sub.add_parser("coherence")
+    rc.add_argument("scope")
+    rc.add_argument("--repo", type=Path, required=True)
+    rc.add_argument("--generators-file", type=Path, default=None)
+    rc.add_argument("--missing-evidence", action="store_true")
+
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    try:
+        if args.group == "dispatch":
+            q_out = (
+                args.query_output_file.read_text(encoding="utf-8")
+                if args.query_output_file is not None
+                else None
+            )
+            prompt = dispatch_verifier(
+                args.move,
+                args.target,
+                commit=args.commit,
+                repo=args.repo,
+                query_name=args.query,
+                query_output=q_out,
+                verifier_session=args.verifier_session,
+                author_session=args.author_session,
+                runner=runner,
+            )
+            if args.format == "json":
+                print(json.dumps(prompt.to_dict(), indent=2, sort_keys=True))
+            else:
+                print(prompt.render_text())
+            return 0
+
+        if args.group == "audit":
+            if args.verb == "assertions":
+                res = audit_assertions(
+                    args.repo,
+                    args.target,
+                    commit=args.commit,
+                    scratch_dir=args.scratch_dir,
+                    change_ref=args.change,
+                    runner=runner,
+                )
+            elif args.verb == "evidence":
+                res = audit_evidence(
+                    args.repo,
+                    args.target,
+                    commit=args.commit,
+                    scratch_dir=args.scratch_dir,
+                    change_ref=args.change,
+                    runner=runner,
+                )
+            else:
+                res = audit_decision(
+                    args.repo,
+                    args.target,
+                    commit=args.commit,
+                    scratch_dir=args.scratch_dir,
+                    change_ref=args.change,
+                    runner=runner,
+                )
+            print(json.dumps(res, indent=2, sort_keys=True))
+            return 0
+
+        if args.group == "review":
+            if args.verb == "run":
+                res = review_run(
+                    args.repo,
+                    args.scope,
+                    fetched_base_ref=args.fetched_base,
+                    scratch_dir=args.scratch_dir,
+                    change_ref=args.change,
+                    runner=runner,
+                )
+            else:
+                gens: dict[str, str] = {}
+                if args.generators_file is not None:
+                    gens = json.loads(args.generators_file.read_text(encoding="utf-8"))
+                res = review_coherence(
+                    args.repo,
+                    args.scope,
+                    declared_generators=gens,
+                    verification_evidence_complete=not args.missing_evidence,
+                    runner=runner,
+                )
+            print(json.dumps(res, indent=2, sort_keys=True))
+            return 0
+    except VerificationError as exc:
+        print(json.dumps(exc.to_dict(), indent=2, sort_keys=True))
+        return 1
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

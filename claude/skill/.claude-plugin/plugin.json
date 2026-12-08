@@ -1,0 +1,17 @@
+{
+  "name": "skill",
+  "version": "0.1.0",
+  "description": "Author and audit plugin skills under the source root",
+  "author": {
+    "name": "Outcome Engineering"
+  },
+  "homepage": "https://github.com/outcomeeng/plugins-src",
+  "repository": "https://github.com/outcomeeng/plugins-src",
+  "license": "UNLICENSED",
+  "keywords": [
+    "skill",
+    "author",
+    "audit",
+    "plugin-source"
+  ]
+}

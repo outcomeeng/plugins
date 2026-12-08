@@ -1,0 +1,23 @@
+{
+  "name": "outcomeeng",
+  "owner": {
+    "name": "Simon Heimlicher"
+  },
+  "plugins": [
+    {
+      "name": "change-graph",
+      "source": "./claude/change-graph",
+      "description": "Change record form checks, Change Transitions, and Design Document pages and bundles"
+    },
+    {
+      "name": "product-graph",
+      "source": "./claude/product-graph",
+      "description": "Product Tree moves, layered Role context, and isolated Role session launch prompts"
+    },
+    {
+      "name": "skill",
+      "source": "./claude/skill",
+      "description": "Author and audit plugin skills under the source root"
+    }
+  ]
+}

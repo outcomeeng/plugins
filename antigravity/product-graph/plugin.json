@@ -1,0 +1,19 @@
+{
+  "name": "product-graph",
+  "version": "0.1.0",
+  "description": "Product Tree moves, layered Role context, and isolated Role session launch prompts",
+  "author": {
+    "name": "Outcome Engineering"
+  },
+  "homepage": "https://github.com/outcomeeng/plugins-src",
+  "repository": "https://github.com/outcomeeng/plugins-src",
+  "license": "UNLICENSED",
+  "keywords": [
+    "product-graph",
+    "product-tree",
+    "context",
+    "launch"
+  ],
+  "displayName": "Product Graph",
+  "category": "Developer Tools"
+}

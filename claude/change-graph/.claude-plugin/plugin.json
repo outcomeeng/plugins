@@ -1,0 +1,17 @@
+{
+  "name": "change-graph",
+  "version": "0.1.0",
+  "description": "Change record form checks, Change Transitions, and Design Document pages and bundles",
+  "author": {
+    "name": "Outcome Engineering"
+  },
+  "homepage": "https://github.com/outcomeeng/plugins-src",
+  "repository": "https://github.com/outcomeeng/plugins-src",
+  "license": "UNLICENSED",
+  "keywords": [
+    "change-graph",
+    "change-store",
+    "transitions",
+    "design-document"
+  ]
+}

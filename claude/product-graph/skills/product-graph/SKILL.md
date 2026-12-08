@@ -1,0 +1,352 @@
+---
+name: product-graph
+description: >-
+  Operates Product Tree (`spx/`) context, root guides, public privacy guard, authoring, verification,
+  and integration workflows (`context`, `guide`, `guard`, `author`, `audit`, `review`, `apply`). Use
+  when loading Role rules or Query Context, assembling Role launch prompts, checking or rendering
+  root guides (`CLAUDE.md` and its sibling), installing or checking the public-repository
+  privacy guard, declaring or implementing `spx/` nodes, auditing specs or Decision Records, reviewing
+  changesets, or syncing, opening PRs, and merging Product Tree branches.
+allowed-tools:
+  - Read
+  - Write
+  - Edit
+  - Grep
+  - Glob
+  - Agent
+  - Skill
+  - Bash(python3:*)
+  - Bash(git:*)
+arguments: group verb target
+argument-hint: context role <role> <move> | context launch <role> <target> | guide <check|write> | guard <check|install|patterns> | author <declare|specify|implement|fix> <target> | audit <assertions|evidence|decision> <target> | review <run|coherence> <scope> | apply <check|round|repair|handoff|commit|sync|pr|merge> <target>
+---
+
+# product-graph
+
+The `/product-graph` skill exposes the `context`, `guide`, `guard`, `author`, `audit`, `review`, and `apply` command groups, backed by the plugin's bundled scripts, `assets/base-guide.md`, and `assets/public_guard.py`, and pairs with the Role subagents (`author`, `verifier`, and `applier`).
+
+| Command                                         | Verb               | Result                                                                                                                                                                                                                                         |
+| ----------------------------------------------- | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/product-graph context role <role> <move>`     | `context role`     | Prints the ordered Session Context layers (Role rules, session state, and named Query Context) for one Position or Role and move.                                                                                                              |
+| `/product-graph context launch <role> <target>` | `context launch`   | Assembles the one isolated launch prompt for an `author`, `fixer`, `verifier`, or `applier` session under its Role subagent.                                                                                              |
+| `/product-graph guide check`                    | `guide check`      | Checks `CLAUDE.md` and its sibling root guide against bundled public-safe `assets/base-guide.md`, `spx/local/product-part.md` (when present), and public privacy rules without writing, printing byte sizes against 32768 bytes. |
+| `/product-graph guide write`                    | `guide write`      | Renders bundled public-safe `assets/base-guide.md` above the repository's Product Part (`spx/local/product-part.md` or existing root guides) byte-identical with fail-safe `public` visibility and privacy checks.                             |
+| `/product-graph guard check`                    | `guard check`      | Scans a commit range, pre-push ref updates, or tracked files for session IDs, user or host names, local home paths, and private page links, or checks installed guard files against `assets/public_guard.py`.                                  |
+| `/product-graph guard install`                  | `guard install`    | Installs standalone stdlib `.githooks/public_guard.py` (from `assets/public_guard.py`), the repository `pre-push` hook (or `lefthook.yml` entry), and `.github/workflows/public-privacy-guard.yml` into a public repository.                   |
+| `/product-graph guard patterns`                 | `guard patterns`   | Lists the four public-repository private-string rule classes (`session_id`, `user_or_host`, `local_home_path`, `private_page_link`) in text or JSON format.                                                                                    |
+| `/product-graph author declare <subsection>`    | `author declare`   | Launches an Author session to write a Node declaration or Decision Record from a Declarations subsection and commit it for the next step's gate.                                                                                               |
+| `/product-graph author specify <node>`          | `author specify`   | Launches an Author session to write Evidence artifacts matching the Node's Malleability, link their slugs, and commit them for the next step's gate.                                                                                           |
+| `/product-graph author implement <node>`        | `author implement` | Launches an Author session that dispatches the repository's language skill to satisfy declared Evidence and commits the exact implementation before Verification.                                                                              |
+| `/product-graph author fix <node>`              | `author fix`       | Launches a fresh Fixer session (never the author of the rejected Round) with earlier Round artifacts and verdicts, committing the repair before Verification.                                                                                  |
+| `/product-graph audit assertions <node>`        | `audit assertions` | Launches an isolated Verifier session to audit a Node's `Audit` rows (read-only) and seal one `spx verification run` returning its token.                                                                                                      |
+| `/product-graph audit evidence <node>`          | `audit evidence`   | Launches an isolated Verifier session to audit linked `tests/` and `evals/` of an Implementation-Malleable Node and seal separate `test` and `eval` runs.                                                                                      |
+| `/product-graph audit decision <record>`        | `audit decision`   | Launches an isolated Verifier session to audit a whole pinned PDR or ADR on type-content fit, placement, authority, form, and consistency, sealing one run.                                                                                    |
+| `/product-graph review run <scope>`             | `review run`       | Launches an isolated Verifier session to review a committed `<base>..<head>` Changeset (rejecting `stale-base`) and seal one `review` run returning its token.                                                                                 |
+| `/product-graph review coherence <scope>`       | `review coherence` | Launches an isolated Verifier session to judge whether `<base>..<head>` is one coherent unit (`APPROVED`, `REJECTED` with split sequence, or `UNKNOWN`).                                                                                       |
+| `/product-graph apply check <change>`           | `apply check`      | Runs the Application check against the current default branch, waiting on open blockers and lowering to Sliced on any drifted Base, Malleability, deletion, move, replace, or infra line.                                                      |
+| `/product-graph apply round <subsection>`       | `apply round`      | Launches the next Author, Fixer, or Verifier Round in record order via `/product-graph context launch`, releasing the Change when the Maintainer Round cap is reached.                                                                         |
+| `/product-graph apply repair <finding>`         | `apply repair`     | Applies and commits a bounded Mechanical Repair (refusing Decision Record or behavioral edits) and reruns Validate plus invalidated checks.                                                                                                    |
+| `/product-graph apply handoff <change>`         | `apply handoff`    | Stages an operational Handoff and release Transition YAML (no words of the Operator) or verifies Applied close conditions and stages the Applied Transition YAML.                                                                              |
+| `/product-graph apply commit <paths>`           | `apply commit`     | Stages explicit paths for one concern, commits via a scratch message file (`git commit -F`) without `--no-verify` or agent identity markers, and records the verification state.                                                               |
+| `/product-graph apply sync`                     | `apply sync`       | Fetches and brings the current branch or clean detached HEAD current per the repository's Product Part without `git reset` or `git stash`, reporting status with preservation proof.                                                           |
+| `/product-graph apply pr <branch>`              | `apply pr`         | Verifies `VERIFICATION_READINESS` and matching write target, pushes with explicit `HEAD:refs/heads/<branch>`, opens the pull request ready via `--body-file`, and watches checks once.                                                         |
+| `/product-graph apply merge <pr>`               | `apply merge`      | Enforces `VERIFICATION_READINESS`, `MERGE_READINESS`, `DEPLOYMENT_READINESS`, and `RELEASE_READINESS` in order per least Malleability and the Product Part, guarding the merge point.                                                          |
+
+## context role
+
+1. **Stage payload files.** Write any multi-line session state or pre-fetched Change Graph Query Context to files inside the harness scratch directory (never pass multi-line text, code spans, quotes, shell metacharacters, or JSON inline, through a heredoc, or through a pipe).
+   - Result: scratch file paths ready for `--session-state-file` or `--query-output-file` when needed.
+2. **Print the layered context.** Run the context script with the Position or Role, move, repository root (`--repo`), and target (`--target` for Product Tree Queries `Scope`, `Structure`, `Work`, `Provides`, `Verification`, `State`, `Record`, `Naming`, `History`, and `Entry`, or `--query-output-file` / `--change-context-script` for Change Graph Queries `Refinement`, `Application`, `Audit`, `Close`, `Review`, `Priority`, `Parent`, and `Carry-forward`):
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/context.py" role <role> <move> --repo <repo-root> --target <target>
+   ```
+
+   Pass `--format json` when structured layer fields are needed, and pass `--session-state-file <path>`, `--query <query>`, or `--query-output-file <path>` when overriding defaults.
+   - Result: the ordered Session Context layers (`# Role Rules`, `# Session State`, and `# Move Context: <Query>` when the move names a Query) printed verbatim to standard output.
+3. **Deliver layers verbatim.** Hand the script's output unchanged to the invoking Position or Role session without summarizing, omitting, or adding Role rules outside the script output.
+   - Result: the invoking session holds its exact Role rules, session state, and verbatim Query Context.
+
+## context launch
+
+1. **Validate the Role and session state.** Select the Role (`author`, `fixer`, `verifier`, or `applier`), target, move (`declare`, `specify`, `implement`, `audit`, `review`, `close`, or `apply`), and session state inputs:
+   - `author`: target subsection (default Query: `Work`); dispatches `product-graph:author`.
+   - `fixer`: target subsection plus earlier Round artifacts and verdicts written to scratch files (`--earlier-artifacts-file`, `--earlier-verdicts-file`; default Query: `Work`); dispatches `product-graph:author`.
+   - `verifier`: target plus committed subject SHA (`--commit <sha>`; default Query: `Verification` for `audit`, `Review` for `review`, `Close` for `close`); never pass earlier Round artifacts, earlier verdicts, Fixer instructions, or launcher reasoning; dispatches `product-graph:verifier`.
+   - `applier`: target Change plus active Claim (`--claim <holder>`) and optional Handoff scratch file (`--handoff-file <path>`; default Query: `Application`); dispatches `product-graph:applier`.
+   - Result: validated Role inputs and scratch file paths preserving Verifier isolation.
+2. **Assemble the launch prompt.** Run the context script to print the one isolated launch prompt:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/context.py" launch <role> <target> --move <move> --repo <repo-root>
+   ```
+
+   Pass `--commit <sha>` for `verifier`, `--earlier-artifacts-file <file> --earlier-verdicts-file <file>` for `fixer`, and `--claim <holder>` (with optional `--handoff-file <file>`) for `applier`. Pass `--query <query>`, `--query-output-file <file>`, or `--change-context-script <file>` when supplying an explicit Query or Change Graph Query output.
+   - Result: one launch prompt holding only the target, session state, Role rules from `context role`, and verbatim Query Context printed to standard output.
+3. **Start the Role session.** Launch the Role's subagent with the assembled launch prompt alone and no text from the launcher's conversation.
+   - Result: an isolated Role session running under `CLAUDE.md` and its assembled launch prompt.
+
+## guide check
+
+1. **Check both root guides without modifying any file.** Run the guide script against the target repository root using the bundled public-safe `assets/base-guide.md` (`${CLAUDE_SKILL_DIR}/assets/base-guide.md`). Visibility defaults fail-safe to `public` unless `--visibility private` or `spx/local/product-part.md` front matter sets `visibility: private`; pass `--verify-remote` when checking a `private` repository with a GitHub remote and `gh` available:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/guide.py" check --repo <repo-root> --base-guide "${CLAUDE_SKILL_DIR}/assets/base-guide.md"
+   ```
+
+   - Result: exits zero when both `CLAUDE.md` and its sibling root guide match `assets/base-guide.md` above `## This repository`, match `spx/local/product-part.md` (when present) and each other from `## This repository` onward, and satisfy the five-class privacy guard under `public` visibility; fails naming offending file(s) or findings (`shape_refused`, `invalid_frontmatter`, `privacy_violation`, `visibility_mismatch`, or drift) without writing, and prints each file's byte size against 32768 bytes with any overage named.
+
+## guide write
+
+1. **Render the bundled Base Guide above the Product Part.** Run the guide script against the target repository root using the bundled public-safe `assets/base-guide.md` (`${CLAUDE_SKILL_DIR}/assets/base-guide.md`). When `spx/local/product-part.md` is present, its valid YAML front matter (`visibility: public | private`) is stripped and its bytes from `## This repository` onward render into both root guides (creating them if absent); when absent, the script falls back to matching `## This repository` onward in existing root guides. Pass `--verify-remote` when writing with `visibility: private` and a GitHub remote with `gh` available:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/guide.py" write --repo <repo-root> --base-guide "${CLAUDE_SKILL_DIR}/assets/base-guide.md"
+   ```
+
+   - Result: refuses without writing on malformed front matter or unrecognized `visibility` (`invalid_frontmatter`), missing file or missing `## This repository` heading (`shape_refused`), mismatched fallback Product Parts (`product_part_mismatch`), any five-class privacy finding under `public` visibility (`privacy_violation`), or a `PUBLIC` GitHub remote under `--verify-remote` (`visibility_mismatch`); otherwise writes `CLAUDE.md` and its sibling root guide byte-identical preserving the Product Part verbatim, and prints each file's byte size against 32768 bytes with any overage named.
+
+## guard check
+
+1. **Scan commits, tracked files, or installed guard files without writing.** Run the public privacy guard script against the target repository root. Pass `--range <base>..<head>` to scan commit messages and added diff lines across a commit range, `--tree` to scan tracked files at `HEAD`, `--pre-push` to read Git pre-push ref updates from standard input, or `--check-installed` (with `--template "${CLAUDE_SKILL_DIR}/assets/public_guard.py"`) to verify that `.githooks/public_guard.py`, the repository pre-push hook, and `.github/workflows/public-privacy-guard.yml` exist and match the bundled template:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/public_guard.py" check --repo <repo-root> --template "${CLAUDE_SKILL_DIR}/assets/public_guard.py" --check-installed
+   ```
+
+   - Result: exits zero when no session IDs (`session_id`), user or host names (`user_or_host`), local home paths (`local_home_path`), private page links (`private_page_link`), or installed-file drift exist (honoring allowlisted public artifact IDs listed under the `allowArtifacts` array in `.public-guard-allow.json`, e.g., `{"allowArtifacts": ["<artifact-id>"]}`); otherwise exits 1 naming each offending commit SHA, `commit-message` or `path:line`, and rule class (or drifted file path).
+
+## guard install
+
+1. **Install the standalone stdlib pre-push hook and CI workflow.** Run the public privacy guard installer against the target repository root using the bundled standalone template (`${CLAUDE_SKILL_DIR}/assets/public_guard.py`). Pass `--hook-mode githooks` (default, configuring `core.hooksPath` to `.githooks`) or `--hook-mode lefthook` when the repository manages hooks with Lefthook:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/public_guard.py" install --repo <repo-root> --template "${CLAUDE_SKILL_DIR}/assets/public_guard.py"
+   ```
+
+   - Result: writes `.githooks/public_guard.py` byte-identical to `assets/public_guard.py` (with zero plugin imports), writes `.githooks/pre-push` (or updates `lefthook.yml`) and `.github/workflows/public-privacy-guard.yml` with zero embedded local home paths or private literals, configures `core.hooksPath` when using `githooks`, and reports each installed path.
+2. **Verify the installed guard immediately.** Run `guard check --check-installed` on the same repository root:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/public_guard.py" check --repo <repo-root> --template "${CLAUDE_SKILL_DIR}/assets/public_guard.py" --check-installed
+   ```
+
+   - Result: exits zero confirming `.githooks/public_guard.py`, the repository pre-push hook, and `.github/workflows/public-privacy-guard.yml` are installed and drift-free.
+
+## guard patterns
+
+1. **List the public privacy guard rule classes.** Run the public privacy guard script with `patterns` to print all four rule classes (`session_id`, `user_or_host`, `local_home_path`, `private_page_link`) in text format (default) or structured JSON (`--format json`):
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/public_guard.py" patterns [--format text|json]
+   ```
+
+   - Result: exits zero printing each `<rule>: <description>` line in text format, or a JSON object `{"command": "patterns", "rules": [...]}` carrying all four rule classes and descriptions when `--format json` is passed.
+
+## author declare
+
+1. **Assemble the Author launch prompt.** Prepare the Declarations subsection payload in a scratch file and assemble the `author` launch prompt (`Work` Query) through `/product-graph context launch`:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/author.py" dispatch declare <target> --repo <repo-root>
+   ```
+
+   - Result: an isolated Author launch prompt carrying Role rules from `/product-graph context` and verbatim `Work` Query Context.
+2. **Launch the Author session to write declarations.** Start `product-graph:author` with the assembled prompt alone. Inside the Author session, run `python3 "${CLAUDE_SKILL_DIR}/../../scripts/author.py" declare --repo <repo-root> --subsection-file <scratch-file>` to assign the Index from prerequisites, write only the seven valid Node kinds or canonical PDR/ADR forms with unique slugged untagged rows under typed headings matching Malleability, and write no tests, evals, probes, or implementation code.
+   - Result: declared spec or Decision Record files written cleanly with no Evidence or code files touched.
+3. **Commit the declaration step.** Commit the authored decision or spec files with a scratch message file before handing back to the next step's gate.
+   - Result: committed decision or spec step ready for independent Audit.
+
+## author specify
+
+1. **Assemble the Author launch prompt.** Assemble the `author` launch prompt (`specify` move, `Work` Query) through `/product-graph context launch`:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/author.py" dispatch specify <node> --repo <repo-root>
+   ```
+
+   - Result: an isolated Author launch prompt carrying Role rules from `/product-graph context` and verbatim `Work` Query Context.
+2. **Launch the Author session to write and link Evidence.** Start `product-graph:author` with the assembled prompt alone. Inside the Author session, run `python3 "${CLAUDE_SKILL_DIR}/../../scripts/author.py" specify --repo <repo-root> --node <node> --artifacts-file <scratch-file>` to write behavior-coupled tests, eval definitions, or probe protocols matching the Node's Malleability, leave `Audit` rows unlinked, verify unimplemented tests fail only because governed behavior is absent, and link each plain slug.
+   - Result: Evidence artifacts written and linked from the Node spec without weakening declarations.
+3. **Commit the verification step.** Commit the linked Evidence artifacts and slug-link updates with a scratch message file before handing back to the next step's gate.
+   - Result: committed verification step ready for implementation.
+
+## author implement
+
+1. **Resolve the artifact kind or language skill and assemble the launch prompt.** Assemble the `author` launch prompt (`implement` move, `Work` Query) through `/product-graph context launch` and detect the matching language skill from the repository manifest (`pyproject.toml`, `tsconfig.json`, `Cargo.toml`, or `go.mod`), stopping cleanly naming the missing capability when absent:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/author.py" dispatch implement <node> --repo <repo-root>
+   ```
+
+   - Result: resolved artifact-kind or language skill dispatch target and isolated Author launch prompt.
+2. **Launch the Author session to implement.** Start `product-graph:author` with the assembled prompt alone to compose the dispatched skill (such as `/skill author` for plugin skills or the detected language skill for code) without editing spec Assertions, Decision Records, or linked Evidence, and without placing Product Tree paths in code comments or docstrings.
+   - Result: implementation satisfying declared Evidence with zero governance edits.
+3. **Commit before Verification.** Run `python3 "${CLAUDE_SKILL_DIR}/../../scripts/author.py" implement --repo <repo-root> --paths-file <scratch-paths-file> --message-file <scratch-message-file>` to verify boundaries and commit the exact implementation state before handing back for Verification.
+   - Result: clean committed implementation state ready for Verification.
+
+## author fix
+
+1. **Enforce fresh Fixer identity and stage prior Round inputs.** Write the earlier Round's artifacts, sealed verdicts, and any Maintainer-authorized fix instructions to scratch files. Assemble the `fixer` launch prompt (`Work` Query) through `/product-graph context launch`, verifying the Fixer session is never the session that authored the rejected Round:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/author.py" dispatch fix <node> --repo <repo-root> --session-id <current-session> --prior-author-session <rejected-session> --earlier-artifacts-file <scratch-artifacts> --earlier-verdicts-file <scratch-verdicts>
+   ```
+
+   - Result: an isolated Fixer launch prompt under the `author` subagent carrying the earlier Round's artifacts and verdicts.
+2. **Launch the fresh Fixer session.** Start `product-graph:author` with the assembled Fixer prompt alone so it repairs every finding in the rejected Round without touching unrelated work.
+   - Result: repaired artifacts on the target Node or step.
+3. **Commit the repair before Verification.** Commit the exact repair state with a scratch message file before handing back for an isolated Verifier Round.
+   - Result: clean committed repair ready for fresh Verification.
+
+## audit assertions
+
+1. **Assemble the isolated Verifier launch prompt.** Assemble the `verifier` launch prompt (`audit` move, `Verification` Query) through `/product-graph context launch` with the target Node and committed subject SHA, never passing earlier verdicts, Fixer instructions, or launcher reasoning, and never running verification inline as a Position holder or Author:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/verify.py" dispatch audit <node> --commit <sha> --repo <repo-root>
+   ```
+
+   - Result: an isolated Verifier launch prompt holding only the target, committed SHA, Role rules from `/product-graph context`, and verbatim `Verification` Query Context.
+2. **Launch the Verifier session to audit `Audit` rows read-only.** Start `product-graph:verifier` with the assembled prompt alone. Inside the Verifier session, run `python3 "${CLAUDE_SKILL_DIR}/../../scripts/verify.py" audit assertions <node> --repo <repo-root> --commit <sha> --scratch-dir <scratch-dir>` to open an `spx verification run`, record one root scope unit, then append each `Audit` row's child scope unit and any finding incrementally via file payloads as each row is judged before `finish` (skipping non-`Audit` rows, never batching at `finish`, never modifying any file or executing tests/evals), and seal the run.
+   - Result: sealed `spx verification run` (`approved` or `rejected`), its run token, and its rendered projection returned to the launcher.
+
+## audit evidence
+
+1. **Assemble the isolated Verifier launch prompt.** Assemble the `verifier` launch prompt (`audit` move, `Verification` Query) through `/product-graph context launch` for the target Implementation-Malleable Node and committed subject SHA:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/verify.py" dispatch audit <node> --commit <sha> --repo <repo-root>
+   ```
+
+   - Result: an isolated Verifier launch prompt for evidence inspection.
+2. **Launch the Verifier session to audit linked `tests/` and `evals/`.** Start `product-graph:verifier` with the assembled prompt alone. Inside the Verifier session, run `python3 "${CLAUDE_SKILL_DIR}/../../scripts/verify.py" audit evidence <node> --repo <repo-root> --commit <sha> --scratch-dir <scratch-dir>` to refuse non-implementation Malleability, inspect linked tests and evals read-only, append each path's scope unit and finding incrementally via file payloads as judgment completes before `finish` (never batching at `finish`), and seal separate `test` and `eval` `spx verification run` verdicts.
+   - Result: separate sealed `test` and `eval` run tokens and rendered projections (or a Malleability refusal on non-implementation Nodes).
+
+## audit decision
+
+1. **Assemble the isolated Verifier launch prompt.** Assemble the `verifier` launch prompt (`audit` move, `Verification` Query) through `/product-graph context launch` for the target PDR or ADR and committed subject SHA:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/verify.py" dispatch audit <record> --commit <sha> --repo <repo-root>
+   ```
+
+   - Result: an isolated Verifier launch prompt targeting the whole pinned Decision Record.
+2. **Launch the Verifier session to judge the whole pinned Decision Record.** Start `product-graph:verifier` with the assembled prompt alone. Inside the Verifier session, run `python3 "${CLAUDE_SKILL_DIR}/../../scripts/verify.py" audit decision <record> --repo <repo-root> --commit <sha> --scratch-dir <scratch-dir>` to record the whole-record scope unit before judging type-content fit, placement, authority, opening, voice, rule form, and ancestor consistency without exempting unchanged lines, append each finding incrementally via file payloads before `finish` (never batching at `finish`), and seal the run.
+   - Result: sealed `spx verification run` token (`approved` or `rejected`) and rendered projection returned to the launcher.
+
+## review run
+
+1. **Assemble the isolated Verifier launch prompt.** Assemble the `verifier` launch prompt (`review` move, `Review` Query) through `/product-graph context launch` for the committed `<base>..<head>` scope:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/verify.py" dispatch review <base>..<head> --commit <head-sha> --repo <repo-root>
+   ```
+
+   - Result: an isolated Verifier launch prompt carrying verbatim `Review` Query Context and no earlier verdicts.
+2. **Launch the Verifier session to review every changed authored file.** Start `product-graph:verifier` with the assembled prompt alone. Inside the Verifier session, run `python3 "${CLAUDE_SKILL_DIR}/../../scripts/verify.py" review run <base>..<head> --repo <repo-root> --fetched-base <origin-base> --scratch-dir <scratch-dir>` to refuse behind-base scopes as `stale-base`, read every changed authored file before approval, judge specs against Malleability and structural quality, append each file's scope unit and finding incrementally via file payloads as judgment completes before `finish` (never batching at `finish`), file unrelated standing defects as `FILED` without blocking, and seal one `review` run.
+   - Result: sealed `review` run token (`approved` or `rejected`) and rendered projection (or `stale-base` refusal).
+
+## review coherence
+
+1. **Assemble the isolated Verifier launch prompt.** Assemble the `verifier` launch prompt (`review` move, `Review` Query) through `/product-graph context launch` for the committed `<base>..<head>` scope:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/verify.py" dispatch review <base>..<head> --commit <head-sha> --repo <repo-root>
+   ```
+
+   - Result: an isolated Verifier launch prompt for changeset coherence analysis.
+2. **Launch the Verifier session to judge coherence and split order.** Start `product-graph:verifier` with the assembled prompt alone. Inside the Verifier session, run `python3 "${CLAUDE_SKILL_DIR}/../../scripts/verify.py" review coherence <base>..<head> --repo <repo-root> --generators-file <scratch-generators>` to attribute generated outputs only from declared build relationships and emit `APPROVED`, `REJECTED` with a dependency-ordered split sequence, or `UNKNOWN` when attribution or evidence is missing.
+   - Result: coherence verdict (`APPROVED`, `REJECTED`, or `UNKNOWN`) with cluster or split sequence details.
+
+## apply check
+
+1. **Load Applier rules and Application Context.** Run `/product-graph context role applier apply` (or `/product-graph context launch applier <change> --claim <holder>`) so the session receives its Role rules and verbatim `Application` Query Context from `/product-graph context`.
+   - Result: Applier Role rules and verbatim `Application` Query Context loaded without reading external documents.
+2. **Run the Application check against the default branch.** Write the Change record JSON (Base commit, revisions, blockers, and Declarations subsections) to a scratch file and execute:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/apply.py" check --repo <repo-root> --record-file <scratch-record-json> --default-branch <default-branch>
+   ```
+
+   - Result: returns `waiting_on_blockers` (keeping Maturity `Applicable`), `drifted` (directing lowering to `Sliced` with exact drift findings across Base, Malleability, deletions, moves, replacements, and infrastructure lines), or `passed`.
+
+## apply round
+
+1. **Stage subsection ordering and Round inputs.** Write the ordered Declarations subsections and completed paths to a scratch file; for a `fixer` Round, write earlier Round artifacts and sealed verdicts to scratch files (never pass earlier verdicts, Fixer instructions, or launcher reasoning to a `verifier` Round).
+   - Result: validated scratch payload files honoring record order and Verifier isolation.
+2. **Assemble and launch the Round through `/product-graph context launch`.** Execute:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/apply.py" round <subsection> --repo <repo-root> --subsections-file <scratch-subsections-json> --round <n> --round-cap <cap> --role <author|fixer|verifier> --move <move>
+   ```
+
+   Pass `--commit <sha>` for `verifier` and `--earlier-artifacts-file <file> --earlier-verdicts-file <file>` for `fixer`. When `status` is `launched`, start the returned Role subagent with the printed launch prompt alone; when `status` is `cap_reached`, write a Handoff and release the Change.
+   - Result: an isolated Author, Fixer, or Verifier Round launched exclusively through `/product-graph context launch`, or a clean release on Round cap.
+
+## apply repair
+
+1. **Stage the finding payload and verify Mechanical Repair boundary.** Write the finding JSON (`path`, `kind`, `old_text`, `new_text`, `summary`, `validate_command`, and `invalidated_checks`) to a scratch file and run:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/apply.py" repair --repo <repo-root> --finding-file <scratch-finding-json> --scratch-dir <scratch-dir>
+   ```
+
+   - Result: refuses any Decision Record edit or non-mechanical behavioral change without modifying files; for bounded mechanical fixes (path, link, typo, stated wording, or renamed identifier), applies the edit, commits via a scratch message file, and reruns Validate and every invalidated check.
+
+## apply handoff
+
+1. **Stage an operational Handoff before release or session end.** Write the operational Handoff JSON (`branch`, `head`, `completed_subsections`, `next_subsection`, `blockers`, `hazards`, `maturity`, `harness`, `session_id`, `location`, and optional `position`, with zero words of the Operator) to a scratch file and run:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/apply.py" handoff --handoff-file <scratch-handoff-json> --scratch-dir <scratch-dir>
+   ```
+
+   - Result: validated operational Handoff and release Transition YAML staged in scratch files ready for publication to the Change Store.
+2. **Verify Applied close conditions before closing.** Write the close JSON (`declarations_mode` as `changeset` or `none`, close Audit verdict, finding count, run token, and optional `merge_commit`) to a scratch file and run:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/apply.py" close --repo <repo-root> --close-file <scratch-close-json> --scratch-dir <scratch-dir> --default-branch <default-branch>
+   ```
+
+   - Result: refuses close unless the close Audit is `approved` with zero findings and merge-commit ancestry matches `declarations_mode`; otherwise stages the Applied Transition YAML in a scratch file.
+
+## apply commit
+
+1. **Stage explicit paths and commit via scratch message file.** Write the JSON array of explicit paths for one concern and the Conventional Commits message (containing no agent, model, or attribution marker) to scratch files and run:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/apply.py" commit --repo <repo-root> --paths-file <scratch-paths-json> --message-file <scratch-message-txt> --verification-state <state> --scratch-dir <scratch-dir>
+   ```
+
+   - Result: stages only the named paths, commits via `git commit -F` without `--no-verify`, and prints the commit SHA, staged paths, and recorded verification state.
+
+## apply sync
+
+1. **Fetch and synchronize according to the repository's Product Part.** Run the sync script pointing to the repository root (and `CLAUDE.md` or an explicit policy file when overriding):
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/apply.py" sync --repo <repo-root> --product-part-file "CLAUDE.md"
+   ```
+
+   - Result: brings a behind-base attached branch current by rebase or merge commit per the Product Part (or fast-forwards a clean detached HEAD via `git switch --detach`) without ever running `git reset` or `git stash`, reporting `already_current`, `rebased`, `merged`, `conflict`, `dirty_tree`, or `git_failure` with a preservation proof.
+
+## apply pr
+
+1. **Verify `VERIFICATION_READINESS`, push explicitly, open ready PR, and watch checks.** Write the pull request body to a scratch file and run:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/apply.py" pr --repo <repo-root> --branch <branch> --title "<single-line-title>" --body-file <scratch-body-md> --pr-target <owner/repo> --push-target <owner/repo> --scratch-dir <scratch-dir> --verification-ready --write-permission --product-part-file "CLAUDE.md"
+   ```
+
+   - Result: verifies `VERIFICATION_READINESS` and matching write target, pushes with explicit `HEAD:refs/heads/<branch>`, opens the pull request ready via `--body-file`, and watches required checks through one foreground `gh pr checks --watch` invocation.
+
+## apply merge
+
+1. **Enforce all four readiness gates in order.** Write the merge gate JSON (`pr_ref`, `pr_target`, `head_sha`, `least_malleability`, `verification_readiness`, `merge_readiness`, and any `unrelated_defects` to file in `ISSUES.md`) to a scratch file and run:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/apply.py" merge --repo <repo-root> --merge-file <scratch-merge-json> --scratch-dir <scratch-dir> --product-part-file "CLAUDE.md"
+   ```
+
+   - Result: passes `VERIFICATION_READINESS`, `MERGE_READINESS` (including required checks, Malleability-composed Review or Override, and mutation-point head guard), `DEPLOYMENT_READINESS`, and `RELEASE_READINESS` in order using the transport, method, checks, and reviews named in `CLAUDE.md`'s Product Part, filing any unrelated standing defects in the owning Node's `ISSUES.md` without blocking clean Spec-Malleable merges.

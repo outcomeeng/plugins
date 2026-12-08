@@ -1,0 +1,844 @@
+"""Change Transitions, one-block YAML Transition comments, and non-Transition decide writes."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import re
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Final
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+
+
+def _load_sibling(stem: str) -> Any:
+    mod_name = f"_change_graph_{stem}"
+    cached = sys.modules.get(mod_name)
+    if cached is not None:
+        return cached
+    path = _SCRIPTS_DIR / f"{stem}.py"
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load sibling module {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+if TYPE_CHECKING:
+    from runtime import CommandRunner, default_runner
+    from store import (
+        INVESTMENTS,
+        LIFECYCLES,
+        MATURITIES,
+        PRIMARY_VALUES,
+        PRIORITIES,
+        TRANSITION_KINDS,
+        ChangeStore,
+        open_store,
+    )
+else:
+    _rt = _load_sibling("runtime")
+    CommandRunner = _rt.CommandRunner
+    default_runner = _rt.default_runner
+    _st = _load_sibling("store")
+    INVESTMENTS = _st.INVESTMENTS
+    LIFECYCLES = _st.LIFECYCLES
+    MATURITIES = _st.MATURITIES
+    PRIMARY_VALUES = _st.PRIMARY_VALUES
+    PRIORITIES = _st.PRIORITIES
+    TRANSITION_KINDS = _st.TRANSITION_KINDS
+    ChangeStore = _st.ChangeStore
+    open_store = _st.open_store
+
+TERMINAL_LIFECYCLES: Final[frozenset[str]] = frozenset({"Applied", "Abandoned"})
+FORBIDDEN_DELEGATE_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "delegate",
+        "delegated_by",
+        "acting_for",
+        "acted_for",
+        "on_behalf_of",
+        "party",
+        "party_acted_for",
+    }
+)
+HANDOFF_REQUIRED_KEYS: Final[tuple[str, ...]] = ("branch", "head", "next", "location")
+HANDOFF_ALLOWED_KEYS: Final[frozenset[str]] = frozenset(
+    {"branch", "head", "next", "location", "completed", "blockers", "hazards"}
+)
+COMMON_COMMENT_KEYS: Final[frozenset[str]] = frozenset(
+    {"transition", "maturity", "harness", "session", "position", "machine", "worktree"}
+)
+MOVE_SPECIFIC_KEYS: Final[dict[str, frozenset[str]]] = {
+    "claim": frozenset(),
+    "release": frozenset({"handoff"}),
+    "submit": frozenset(),
+    "advance": frozenset({"audit_run"}),
+    "lower": frozenset({"reason"}),
+    "applied": frozenset({"changeset", "audit_run"}),
+    "abandoned": frozenset(),
+}
+
+_SHA_RE: Final = re.compile(r"^[0-9a-f]{40}$")
+_OPERATOR_QUOTE_RE: Final = re.compile(
+    r"(?:\boperator\s+(?:said|wrote|replied|asked|instructed|told)\b"
+    r"|^\s*(?:User|Human|Assistant|Operator)\s*:"
+    r"|transcript\s+excerpt)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_FENCED_YAML_RE: Final = re.compile(r"^```yaml\n(?P<body>.*?)\n```\s*$", re.DOTALL)
+_DECLARATIONS_HEADING_RE: Final = re.compile(r"^##\s+Declarations\s*$", re.MULTILINE)
+_NEXT_H2_RE: Final = re.compile(r"^##\s+", re.MULTILINE)
+_H3_RE: Final = re.compile(r"^###\s+", re.MULTILINE)
+_NONE_LINE_RE: Final = re.compile(r"^(?:-\s*)?`?none`?(?:\b|:|\s|$)", re.IGNORECASE)
+
+
+class TransitionOperationError(RuntimeError):
+    """Structured error raised when a Transition or decide precondition fails."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.detail = dict(detail) if detail is not None else None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"code": self.code, "message": self.message}
+        if self.detail is not None:
+            payload["detail"] = dict(self.detail)
+        return payload
+
+
+def _reject_forbidden_keys(mapping: Mapping[str, Any] | None, *, context: str) -> None:
+    if mapping is None:
+        return
+    for key in mapping:
+        if key.strip().lower() in FORBIDDEN_DELEGATE_KEYS:
+            raise TransitionOperationError(
+                "forbidden_delegate_key",
+                f"{context} must not carry delegate or party-acted-for key {key!r}",
+                detail={"key": key, "context": context},
+            )
+
+
+def validate_no_operator_words(text: str, *, field_name: str) -> None:
+    """Reject Operator quotes or conversation transcript excerpts in persisted writes."""
+    if _OPERATOR_QUOTE_RE.search(text):
+        raise TransitionOperationError(
+            "forbidden_operator_words",
+            f"{field_name} must not hold Operator quotes or transcript excerpts",
+            detail={"field": field_name},
+        )
+
+
+def validate_handoff(handoff: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and normalize a release Handoff mapping."""
+    _reject_forbidden_keys(handoff, context="handoff")
+    unknown = sorted(set(handoff) - HANDOFF_ALLOWED_KEYS)
+    if unknown:
+        raise TransitionOperationError(
+            "invalid_handoff",
+            f"handoff contains unsupported keys: {', '.join(unknown)}",
+            detail={"unknown_keys": unknown},
+        )
+    normalized: dict[str, Any] = {}
+    for req in HANDOFF_REQUIRED_KEYS:
+        raw = handoff.get(req)
+        if not isinstance(raw, str) or not raw.strip():
+            raise TransitionOperationError(
+                "invalid_handoff",
+                f"handoff requires non-empty string key {req!r}",
+                detail={"missing_key": req},
+            )
+        val = raw.strip()
+        validate_no_operator_words(val, field_name=f"handoff.{req}")
+        normalized[req] = val
+    for list_key in ("completed", "blockers", "hazards"):
+        if list_key in handoff and handoff[list_key] is not None:
+            raw_list = handoff[list_key]
+            if not isinstance(raw_list, Sequence) or isinstance(raw_list, (str, bytes)):
+                raise TransitionOperationError(
+                    "invalid_handoff",
+                    f"handoff.{list_key} must be a list of strings",
+                    detail={"key": list_key},
+                )
+            items: list[str] = []
+            for entry in raw_list:
+                text = str(entry).strip()
+                validate_no_operator_words(text, field_name=f"handoff.{list_key}")
+                items.append(text)
+            normalized[list_key] = items
+    return normalized
+
+
+def is_none_declarations_leaf(body: str) -> bool:
+    """Return True when a Change body's Declarations section holds `none` and no subsections."""
+    match = _DECLARATIONS_HEADING_RE.search(body)
+    if match is None:
+        return False
+    rest = body[match.end() :]
+    next_h2 = _NEXT_H2_RE.search(rest)
+    section = rest[: next_h2.start()] if next_h2 is not None else rest
+    if _H3_RE.search(section):
+        return False
+    non_empty = [line.strip() for line in section.splitlines() if line.strip()]
+    if not non_empty:
+        return False
+    return _NONE_LINE_RE.match(non_empty[0]) is not None
+
+
+def _format_yaml_scalar(value: str) -> str:
+    if any(ch in value for ch in (":", "#", '"', "'", "\n", "[", "]", "{", "}")):
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        return f'"{escaped}"'
+    return value
+
+
+def _unquote_yaml_scalar(raw: str) -> str:
+    text = raw.strip()
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        inner = text[1:-1]
+        return inner.replace("\\n", "\n").replace('\\"', '"').replace("\\\\", "\\")
+    if len(text) >= 2 and text[0] == "'" and text[-1] == "'":
+        return text[1:-1]
+    return text
+
+
+def render_transition_comment(
+    transition: str,
+    maturity: str,
+    harness: str,
+    session: str,
+    *,
+    position: str | None = None,
+    machine: str | None = None,
+    worktree: str | None = None,
+    reason: str | None = None,
+    handoff: Mapping[str, Any] | None = None,
+    changeset: str | None = None,
+    audit_run: str | None = None,
+) -> str:
+    """Render one fenced YAML Transition comment block carrying only allowed keys."""
+    if transition not in TRANSITION_KINDS:
+        raise TransitionOperationError(
+            "invalid_transition",
+            f"unsupported transition: {transition!r}",
+        )
+    if maturity not in MATURITIES:
+        raise TransitionOperationError(
+            "invalid_transition",
+            f"unsupported maturity: {maturity!r}",
+        )
+    if not harness.strip() or not session.strip():
+        raise TransitionOperationError(
+            "invalid_transition",
+            "harness and session must be non-empty strings",
+        )
+
+    allowed_extra = MOVE_SPECIFIC_KEYS[transition]
+    provided_extras = {
+        "reason": reason,
+        "handoff": handoff,
+        "changeset": changeset,
+        "audit_run": audit_run,
+    }
+    for key, val in provided_extras.items():
+        if val is not None and key not in allowed_extra:
+            raise TransitionOperationError(
+                "invalid_transition",
+                f"key {key!r} is not admitted on {transition!r} Transition comments",
+                detail={"transition": transition, "key": key},
+            )
+    if transition == "applied" and changeset is not None and audit_run is not None:
+        raise TransitionOperationError(
+            "invalid_none_leaf_applied",
+            "applied Transition carries either changeset or audit_run, never both",
+        )
+
+    lines: list[str] = [
+        "```yaml",
+        f"transition: {_format_yaml_scalar(transition)}",
+        f"maturity: {_format_yaml_scalar(maturity)}",
+        f"harness: {_format_yaml_scalar(harness.strip())}",
+        f"session: {_format_yaml_scalar(session.strip())}",
+    ]
+    if position is not None and position.strip():
+        validate_no_operator_words(position, field_name="position")
+        lines.append(f"position: {_format_yaml_scalar(position.strip())}")
+    if machine is not None and machine.strip():
+        lines.append(f"machine: {_format_yaml_scalar(machine.strip())}")
+    if worktree is not None and worktree.strip():
+        lines.append(f"worktree: {_format_yaml_scalar(worktree.strip())}")
+    if reason is not None:
+        validate_no_operator_words(reason, field_name="reason")
+        lines.append(f"reason: {_format_yaml_scalar(reason.strip())}")
+    if handoff is not None:
+        clean_handoff = validate_handoff(handoff)
+        lines.append("handoff:")
+        for h_key, h_val in clean_handoff.items():
+            if isinstance(h_val, list):
+                if not h_val:
+                    lines.append(f"  {h_key}: []")
+                else:
+                    lines.append(f"  {h_key}:")
+                    for item in h_val:
+                        lines.append(f"    - {_format_yaml_scalar(str(item))}")
+            else:
+                lines.append(f"  {h_key}: {_format_yaml_scalar(str(h_val))}")
+    if changeset is not None:
+        validate_no_operator_words(changeset, field_name="changeset")
+        lines.append(f"changeset: {_format_yaml_scalar(changeset.strip())}")
+    if audit_run is not None:
+        validate_no_operator_words(audit_run, field_name="audit_run")
+        lines.append(f"audit_run: {_format_yaml_scalar(audit_run.strip())}")
+    lines.append("```")
+    return "\n".join(lines) + "\n"
+
+
+def parse_and_validate_transition_comment(comment_text: str) -> dict[str, Any]:
+    """Parse one Transition comment and verify it holds one fenced YAML block and valid keys."""
+    if comment_text.count("```") != 2:
+        raise TransitionOperationError(
+            "invalid_comment",
+            "Transition comment must contain exactly one fenced YAML block",
+        )
+    match = _FENCED_YAML_RE.match(comment_text)
+    if match is None:
+        raise TransitionOperationError(
+            "invalid_comment",
+            "Transition comment must hold one fenced yaml block and no prose outside it",
+        )
+    raw_lines = match.group("body").splitlines()
+    parsed: dict[str, Any] = {}
+    idx = 0
+    while idx < len(raw_lines):
+        line = raw_lines[idx]
+        if not line.strip():
+            idx += 1
+            continue
+        if line.startswith(" ") or ":" not in line:
+            raise TransitionOperationError(
+                "invalid_comment", f"malformed YAML line: {line!r}"
+            )
+        key, raw_val = line.split(":", 1)
+        key = key.strip()
+        val = raw_val.strip()
+        if key in parsed:
+            raise TransitionOperationError(
+                "invalid_comment", f"duplicate YAML key: {key!r}"
+            )
+        if key.lower() in FORBIDDEN_DELEGATE_KEYS:
+            raise TransitionOperationError(
+                "forbidden_delegate_key",
+                f"Transition comment must not carry delegate key {key!r}",
+            )
+        if key == "handoff" and val == "":
+            handoff: dict[str, Any] = {}
+            idx += 1
+            while idx < len(raw_lines) and (
+                raw_lines[idx].startswith("  ") or not raw_lines[idx].strip()
+            ):
+                sub = raw_lines[idx]
+                if not sub.strip():
+                    idx += 1
+                    continue
+                if sub.startswith("  ") and not sub.startswith("    ") and ":" in sub:
+                    sk, sv = sub.strip().split(":", 1)
+                    sk = sk.strip()
+                    sv = sv.strip()
+                    if sv == "[]":
+                        handoff[sk] = []
+                        idx += 1
+                    elif sv == "":
+                        items: list[str] = []
+                        idx += 1
+                        while idx < len(raw_lines) and raw_lines[idx].startswith(
+                            "    - "
+                        ):
+                            items.append(_unquote_yaml_scalar(raw_lines[idx][6:]))
+                            idx += 1
+                        handoff[sk] = items
+                    else:
+                        handoff[sk] = _unquote_yaml_scalar(sv)
+                        idx += 1
+                else:
+                    raise TransitionOperationError(
+                        "invalid_comment", f"malformed handoff line: {sub!r}"
+                    )
+            parsed["handoff"] = handoff
+        else:
+            parsed[key] = _unquote_yaml_scalar(val)
+            idx += 1
+
+    transition = parsed.get("transition")
+    maturity = parsed.get("maturity")
+    harness = parsed.get("harness")
+    session = parsed.get("session")
+    if (
+        transition not in TRANSITION_KINDS
+        or maturity not in MATURITIES
+        or not isinstance(harness, str)
+        or not harness
+        or not isinstance(session, str)
+        or not session
+    ):
+        raise TransitionOperationError(
+            "invalid_comment",
+            "Transition comment lacks valid transition, maturity, harness, or session",
+        )
+    allowed_keys = COMMON_COMMENT_KEYS | MOVE_SPECIFIC_KEYS[str(transition)]
+    extra = sorted(set(parsed) - allowed_keys)
+    if extra:
+        raise TransitionOperationError(
+            "invalid_comment",
+            f"Transition comment carries disallowed keys for {transition!r}: {', '.join(extra)}",
+        )
+    if transition == "applied" and "changeset" in parsed and "audit_run" in parsed:
+        raise TransitionOperationError(
+            "invalid_comment",
+            "applied Transition comment cannot carry both changeset and audit_run",
+        )
+    return parsed
+
+
+def _children_of(store: ChangeStore, ref: str) -> list[dict[str, Any]]:
+    listed = store.list_records()
+    records = listed.get("records", [])
+    return [
+        dict(item)
+        for item in records
+        if isinstance(item, Mapping) and item.get("parent") == ref
+    ]
+
+
+def apply_transition(
+    store: ChangeStore,
+    ref: str,
+    transition: str,
+    *,
+    harness: str,
+    session: str,
+    target_maturity: str | None = None,
+    position: str | None = None,
+    machine: str | None = None,
+    worktree: str | None = None,
+    reason: str | None = None,
+    handoff: Mapping[str, Any] | None = None,
+    changeset: str | None = None,
+    audit_run: str | None = None,
+    default_branch_head: str | None = None,
+    audited_revision: str | None = None,
+    extra_keys: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Execute one of the seven Change Transitions strictly through ChangeStore operations."""
+    if transition not in TRANSITION_KINDS:
+        raise TransitionOperationError(
+            "invalid_transition",
+            f"unsupported transition: {transition!r}",
+        )
+    _reject_forbidden_keys(extra_keys, context=transition)
+    if not harness.strip() or not session.strip():
+        raise TransitionOperationError(
+            "invalid_transition",
+            "harness and session must be non-empty strings",
+        )
+
+    loaded = store.read_record(ref, include_history=False, include_transitions=True)
+    record: dict[str, Any] = dict(loaded["record"])
+    cur_maturity = str(record["maturity"])
+    cur_lifecycle = str(record["lifecycle"])
+
+    if cur_lifecycle in TERMINAL_LIFECYCLES:
+        raise TransitionOperationError(
+            "terminal_lifecycle",
+            f"cannot run {transition!r} on terminal Change {ref} ({cur_lifecycle})",
+            detail={"ref": ref, "lifecycle": cur_lifecycle},
+        )
+
+    effective_maturity = cur_maturity
+    effective_reason: str | None = None
+    effective_handoff: dict[str, Any] | None = None
+    effective_changeset: str | None = None
+    effective_audit_run: str | None = None
+
+    if transition == "claim":
+        pass
+    elif transition == "release":
+        if handoff is None:
+            raise TransitionOperationError(
+                "missing_handoff",
+                "release Transition requires a handoff payload",
+            )
+        effective_handoff = validate_handoff(handoff)
+    elif transition == "submit":
+        pass
+    elif transition == "advance":
+        if target_maturity not in MATURITIES:
+            raise TransitionOperationError(
+                "invalid_transition",
+                f"advance requires valid target_maturity, got {target_maturity!r}",
+            )
+        cur_idx = MATURITIES.index(cur_maturity)
+        tgt_idx = MATURITIES.index(target_maturity)
+        if tgt_idx <= cur_idx:
+            raise TransitionOperationError(
+                "invalid_transition",
+                f"advance requires target_maturity higher than {cur_maturity!r}, got {target_maturity!r}",
+            )
+        children = _children_of(store, ref)
+        is_parent = len(children) > 0
+        if target_maturity == "Applicable" and is_parent:
+            raise TransitionOperationError(
+                "parent_not_applicable",
+                f"Parent Change {ref} never reaches Applicable",
+                detail={"ref": ref, "children": [c["ref"] for c in children]},
+            )
+        if tgt_idx >= MATURITIES.index("Framed"):
+            missing_priority = [
+                key
+                for key in ("priority", "primary_value", "investment")
+                if not record.get(key)
+            ]
+            if missing_priority:
+                raise TransitionOperationError(
+                    "missing_priority_decision",
+                    f"advance to {target_maturity} requires priority, primary_value, and investment; missing: {', '.join(missing_priority)}",
+                    detail={"missing": missing_priority},
+                )
+        if target_maturity == "Applicable":
+            if cur_maturity != "Sliced":
+                raise TransitionOperationError(
+                    "invalid_transition",
+                    f"advance to Applicable requires current Maturity Sliced, got {cur_maturity!r}",
+                )
+            if not audit_run or not audit_run.strip():
+                raise TransitionOperationError(
+                    "missing_audit_run",
+                    "advance from Sliced to Applicable requires a sealed audit_run token",
+                )
+            validate_no_operator_words(audit_run, field_name="audit_run")
+            effective_audit_run = audit_run.strip()
+        effective_maturity = target_maturity
+    elif transition == "lower":
+        if target_maturity not in MATURITIES:
+            raise TransitionOperationError(
+                "invalid_transition",
+                f"lower requires valid target_maturity, got {target_maturity!r}",
+            )
+        cur_idx = MATURITIES.index(cur_maturity)
+        tgt_idx = MATURITIES.index(target_maturity)
+        if tgt_idx >= cur_idx:
+            raise TransitionOperationError(
+                "invalid_transition",
+                f"lower requires target_maturity lower than {cur_maturity!r}, got {target_maturity!r}",
+            )
+        if not reason or not reason.strip():
+            raise TransitionOperationError(
+                "missing_reason",
+                "lower Transition requires a non-empty reason",
+            )
+        validate_no_operator_words(reason, field_name="reason")
+        effective_maturity = target_maturity
+        effective_reason = reason.strip()
+    elif transition == "applied":
+        children = _children_of(store, ref)
+        if children:
+            open_children = [
+                c["ref"]
+                for c in children
+                if c.get("lifecycle") not in TERMINAL_LIFECYCLES
+            ]
+            if open_children:
+                raise TransitionOperationError(
+                    "open_children",
+                    f"Parent Change {ref} cannot close Applied while Children remain open: {', '.join(open_children)}",
+                    detail={"open_children": open_children},
+                )
+            if changeset is not None:
+                raise TransitionOperationError(
+                    "invalid_transition",
+                    "Parent Change applied Transition carries no changeset key",
+                )
+            if audit_run is not None and audit_run.strip():
+                validate_no_operator_words(audit_run, field_name="audit_run")
+                effective_audit_run = audit_run.strip()
+        elif is_none_declarations_leaf(str(record.get("body") or "")):
+            if changeset is not None and changeset.strip():
+                raise TransitionOperationError(
+                    "invalid_none_leaf_applied",
+                    "none-Declarations Leaf closes Applied with no changeset key",
+                    detail={"ref": ref},
+                )
+            if not audit_run or not audit_run.strip():
+                raise TransitionOperationError(
+                    "missing_audit_run",
+                    "none-Declarations Leaf requires a sealed audit_run binding default-branch head and record revision",
+                    detail={"ref": ref},
+                )
+            if default_branch_head is not None and not _SHA_RE.fullmatch(
+                default_branch_head.strip()
+            ):
+                raise TransitionOperationError(
+                    "invalid_none_leaf_applied",
+                    f"default_branch_head must be a 40-hex commit SHA, got {default_branch_head!r}",
+                )
+            if audited_revision is not None and audited_revision.strip() != str(
+                record["revision"]
+            ):
+                raise TransitionOperationError(
+                    "stale_revision",
+                    f"audited revision {audited_revision!r} does not match stored revision {record['revision']!r}",
+                )
+            validate_no_operator_words(audit_run, field_name="audit_run")
+            effective_audit_run = audit_run.strip()
+        else:
+            if not changeset or not changeset.strip():
+                raise TransitionOperationError(
+                    "missing_changeset",
+                    "Changeset Leaf requires changeset naming the merged Changeset and merge commit",
+                    detail={"ref": ref},
+                )
+            validate_no_operator_words(changeset, field_name="changeset")
+            effective_changeset = changeset.strip()
+    elif transition == "abandoned":
+        pass
+
+    comment_yaml = render_transition_comment(
+        transition,
+        effective_maturity,
+        harness,
+        session,
+        position=position,
+        machine=machine,
+        worktree=worktree,
+        reason=effective_reason,
+        handoff=effective_handoff,
+        changeset=effective_changeset,
+        audit_run=effective_audit_run,
+    )
+    parse_and_validate_transition_comment(comment_yaml)
+
+    written = store.write_transition(
+        ref,
+        transition,
+        effective_maturity,
+        harness.strip(),
+        session.strip(),
+        position=position.strip() if position and position.strip() else None,
+        machine=machine.strip() if machine and machine.strip() else None,
+        worktree=worktree.strip() if worktree and worktree.strip() else None,
+        reason=effective_reason,
+        handoff=effective_handoff,
+        changeset=effective_changeset,
+        audit_run=effective_audit_run,
+    )
+    return {
+        "record": written["record"],
+        "comment_ref": written["comment_ref"],
+        "comment_yaml": comment_yaml,
+    }
+
+
+def decide_change(
+    store: ChangeStore,
+    ref: str,
+    *,
+    priority: str,
+    primary_value: str,
+    investment: str,
+    extra_keys: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Record a decision to work on a Submitted Change without writing a Transition comment."""
+    _reject_forbidden_keys(extra_keys, context="decide")
+    if priority not in PRIORITIES:
+        raise TransitionOperationError(
+            "invalid_decision_value",
+            f"unsupported priority: {priority!r}",
+            detail={"field": "priority", "value": priority},
+        )
+    if primary_value not in PRIMARY_VALUES:
+        raise TransitionOperationError(
+            "invalid_decision_value",
+            f"unsupported primary_value: {primary_value!r}",
+            detail={"field": "primary_value", "value": primary_value},
+        )
+    if investment not in INVESTMENTS:
+        raise TransitionOperationError(
+            "invalid_decision_value",
+            f"unsupported investment: {investment!r}",
+            detail={"field": "investment", "value": investment},
+        )
+
+    loaded = store.read_record(ref, include_history=False, include_transitions=False)
+    record: dict[str, Any] = dict(loaded["record"])
+    cur_lifecycle = str(record["lifecycle"])
+    if cur_lifecycle != "Submitted":
+        raise TransitionOperationError(
+            "not_submitted",
+            f"decide runs only on a Submitted Change, got Lifecycle {cur_lifecycle!r}",
+            detail={"ref": ref, "lifecycle": cur_lifecycle},
+        )
+
+    published = store.publish_revision(
+        ref,
+        str(record["revision"]),
+        metadata_patch={
+            "priority": priority,
+            "primary_value": primary_value,
+            "investment": investment,
+            "lifecycle": "Available",
+        },
+        body=None,
+    )
+    return {"record": published["record"]}
+
+
+def _read_json_file(path: Path) -> dict[str, Any]:
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise TransitionOperationError(
+            "invalid_input", f"cannot read JSON payload {path}: {exc}"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise TransitionOperationError(
+            "invalid_input", f"JSON payload {path} must be an object"
+        )
+    return parsed
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Execute Change Transitions and non-Transition decide writes over a Change Store."
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def _add_common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--repo", type=Path, required=True)
+        p.add_argument("--ref", required=True)
+        p.add_argument("--scratch-dir", type=Path, default=None)
+
+    def _add_provenance(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--harness", required=True)
+        p.add_argument("--session", required=True)
+        p.add_argument("--position", default=None)
+        p.add_argument("--machine", default=None)
+        p.add_argument("--worktree", default=None)
+
+    for simple in ("claim", "submit", "abandoned"):
+        sp = sub.add_parser(simple)
+        _add_common(sp)
+        _add_provenance(sp)
+
+    p_release = sub.add_parser("release")
+    _add_common(p_release)
+    _add_provenance(p_release)
+    p_release.add_argument("--handoff-file", type=Path, required=True)
+
+    p_advance = sub.add_parser("advance")
+    _add_common(p_advance)
+    _add_provenance(p_advance)
+    p_advance.add_argument("--to", dest="target_maturity", required=True)
+    p_advance.add_argument("--audit-run", default=None)
+
+    p_lower = sub.add_parser("lower")
+    _add_common(p_lower)
+    _add_provenance(p_lower)
+    p_lower.add_argument("--to", dest="target_maturity", required=True)
+    p_lower.add_argument("--reason-file", type=Path, required=True)
+
+    p_applied = sub.add_parser("applied")
+    _add_common(p_applied)
+    _add_provenance(p_applied)
+    p_applied.add_argument("--changeset", default=None)
+    p_applied.add_argument("--audit-run", default=None)
+    p_applied.add_argument("--default-branch-head", default=None)
+    p_applied.add_argument("--audited-revision", default=None)
+
+    p_decide = sub.add_parser("decide")
+    _add_common(p_decide)
+    p_decide.add_argument("--priority", required=True)
+    p_decide.add_argument("--primary-value", required=True)
+    p_decide.add_argument("--investment", required=True)
+
+    return parser
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    runner: CommandRunner = default_runner,
+    store: ChangeStore | None = None,
+) -> int:
+    args = _build_parser().parse_args(argv)
+    try:
+        active_store = (
+            store
+            if store is not None
+            else open_store(
+                args.repo,
+                runner=runner,
+                scratch_dir=args.scratch_dir,
+            )
+        )
+        cmd = str(args.command)
+        if cmd == "decide":
+            result = decide_change(
+                active_store,
+                args.ref,
+                priority=args.priority,
+                primary_value=args.primary_value,
+                investment=args.investment,
+            )
+        else:
+            handoff_data = (
+                _read_json_file(args.handoff_file) if cmd == "release" else None
+            )
+            reason_text = (
+                args.reason_file.read_text(encoding="utf-8").strip()
+                if cmd == "lower"
+                else None
+            )
+            result = apply_transition(
+                active_store,
+                args.ref,
+                cmd,
+                harness=args.harness,
+                session=args.session,
+                target_maturity=getattr(args, "target_maturity", None),
+                position=args.position,
+                machine=args.machine,
+                worktree=args.worktree,
+                reason=reason_text,
+                handoff=handoff_data,
+                changeset=getattr(args, "changeset", None),
+                audit_run=getattr(args, "audit_run", None),
+                default_branch_head=getattr(args, "default_branch_head", None),
+                audited_revision=getattr(args, "audited_revision", None),
+            )
+    except Exception as exc:  # noqa: BLE001
+        to_dict_fn = getattr(exc, "to_dict", None)
+        if callable(to_dict_fn):
+            payload = to_dict_fn()
+        else:
+            payload = {"code": "error", "message": str(exc)}
+        print(json.dumps({"status": "failed", "error": payload}, indent=2))
+        return 1
+
+    print(json.dumps({"status": "succeeded", **result}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

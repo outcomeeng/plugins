@@ -1,0 +1,47 @@
+{
+  "name": "outcomeeng",
+  "interface": {
+    "displayName": "outcomeeng"
+  },
+  "owner": {
+    "name": "Simon Heimlicher"
+  },
+  "plugins": [
+    {
+      "name": "change-graph",
+      "source": {
+        "source": "local",
+        "path": "./codex/change-graph"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    },
+    {
+      "name": "product-graph",
+      "source": {
+        "source": "local",
+        "path": "./codex/product-graph"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    },
+    {
+      "name": "skill",
+      "source": {
+        "source": "local",
+        "path": "./codex/skill"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

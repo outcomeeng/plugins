@@ -1,0 +1,25 @@
+{
+  "name": "change-graph",
+  "version": "0.1.0",
+  "description": "Change record form checks, Change Transitions, and Design Document pages and bundles",
+  "author": {
+    "name": "Outcome Engineering"
+  },
+  "homepage": "https://github.com/outcomeeng/plugins-src",
+  "repository": "https://github.com/outcomeeng/plugins-src",
+  "license": "UNLICENSED",
+  "keywords": [
+    "change-graph",
+    "change-store",
+    "transitions",
+    "design-document"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Change Graph",
+    "shortDescription": "Record, transition, and design Changes behind one Change Store interface",
+    "longDescription": "Exposes the /change-graph skill with record, transition, and design command groups.",
+    "developerName": "Outcome Engineering",
+    "category": "Developer Tools"
+  }
+}

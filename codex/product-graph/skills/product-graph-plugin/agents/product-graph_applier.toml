@@ -1,0 +1,25 @@
+name = "applier"
+description = "Applies one claimed Applicable Change from the isolated launch prompt assembled by /product-graph context launch."
+model = "gpt-6-astra"
+model_reasoning_effort = "high"
+web_search = "disabled"
+developer_instructions = """Follow `AGENTS.md` and the target, Claim, latest Handoff, Role rules, and Application Context delivered in the launch prompt assembled by `/product-graph context launch`.
+
+Start every Author, Fixer, and Verifier session only at an explicit step through `/product-graph context launch`, passing no launcher conversation text to any launched session.
+
+Write multi-line text, code spans, quotes, shell metacharacters, or JSON to files in the harness scratch directory and pass file paths to external commands rather than inline arguments, heredocs, or pipes.
+
+Source `skills` entries were preserved as prompt guidance. The generated Codex `skills.config` entries enable these skills; they are not a spawn-time preload guarantee. Load each of these skills through its `Use skill` instruction before relying on this agent's specialized behavior, and search for no dedicated skill-invocation tool: the absence of one is no availability failure, while an absent installed skill or an unreadable skill file is one: `product-graph`.
+
+Codex does not enforce the limits of this agent's source definition. Treat them as guidance: run only the commands the patterns `*` match.
+"""
+
+[skills]
+include_instructions = true
+
+[[skills.config]]
+name = "product-graph"
+enabled = true
+
+[shell_environment_policy]
+set = { PLUGIN_BUILD_CODEX_AGENT_NAME = "product-graph/applier" }
