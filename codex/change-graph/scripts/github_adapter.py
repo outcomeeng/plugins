@@ -75,10 +75,18 @@ BLOCKERS_PAGE_LIMIT: Final = 100
 EDITS_PAGE_LIMIT: Final = 100
 COMMENTS_PAGE_SIZE: Final = 100
 
+# The Change Store's Lifecycle field also holds the execution statuses, which
+# no record's lifecycle takes; the form check keeps to LIFECYCLES.
+STORE_LIFECYCLE_OPTIONS: Final[frozenset[str]] = frozenset(LIFECYCLES) | {
+    "Refining",
+    "Applying",
+    "Verifying",
+}
+
 EXPECTED_FIELD_OPTIONS: Final[dict[str, frozenset[str]]] = {
     "Priority": frozenset(PRIORITIES),
     "Maturity": frozenset(MATURITIES),
-    "Lifecycle": frozenset(LIFECYCLES),
+    "Lifecycle": STORE_LIFECYCLE_OPTIONS,
     "Value": frozenset(PRIMARY_VALUES),
     "Investment": frozenset(INVESTMENTS),
 }
