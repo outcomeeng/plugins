@@ -59,7 +59,7 @@ Precedence order for how a session works: Operator > this guide > methodology > 
 - Name each Change, page, pull request, commit and run by its full URL in everything you tell the Operator. Never name one by a bare number, a thread id or another identifier alone.
 - Make every new page that puts a design, an analysis or a proposal to the Operator or to another Position, each Design Document included, from the Design Document form via `/change-graph design`: copy the form, write the page as data, and publish a version that pins the data at each change of state. Until a Design Document is Committed, the form stands in place of the bundle methodology states. Move such an open page to the form at its next change. Hand-build no such page.
 - Never ask whether to do work that your assignment, your rank, or an authorization in the grant record already gives you. Do the work and report it.
-- Before you call anything blocked by a permission, read the checkout's `.claude/settings.json` and `.claude/settings.local.json`: their `permissions.allow` and `permissions.additionalDirectories` may already grant it. Check another Position's claim of such a block the same way.
+- Before you call anything blocked by a permission, read the checkout's harness settings to verify whether the permission is already granted. Check another Position's claim of such a block the same way.
 - Beyond a restatement that reaches no effect the guard could object to, never look for, propose or order a way around a block.
 - Outside the Declarations of an Applicable Change and a repair a Review or Audit finding directs, change a skill or a guide only for a clear gap or a clear mistake against the Operator's words, and leave the rest of it alone, even where a fix looks obvious.
 
@@ -67,4 +67,21 @@ Precedence order for how a session works: Operator > this guide > methodology > 
 
 - Check each Position you oversee at least once an hour and whenever a message wakes you. Take the required action (unblock, prompt, restart, stop, or escalate). Never only report status.
 - Hand off at your next commit or reply, whichever comes first, once your context passes 600k tokens. If a Position you oversee passes 600k tokens and neither commits nor replies within an hour, message it to hand off immediately.
-- Quit a handed-off session only after the hand-off finishes and all five conditions of the Reset of a Position hold. Then start a fresh session in the same worktree with the model the ended session ran and the Position name: `claude --model <model> -n "<Position name>" "/hold-position resume"`, or `agy --model <model>`, then, once it idles, `/rename <Position name>` and `/hold-position resume`. Never run `/clear` on the session.
+- Quit a handed-off session only after the hand-off finishes and all five conditions of the Reset of a Position hold. Then start a fresh session in the same worktree with the model the ended session ran and the Position name using the orchestration skill's reset flow. Never clear the session in place.
+
+<!-- harness:claude -->
+
+## Claude Code
+
+- Before you call anything blocked by a permission, read the checkout's `.claude/settings.json` and `.claude/settings.local.json`: their `permissions.allow` and `permissions.additionalDirectories` may already grant it. Check another Position's claim of such a block the same way.
+- When starting a fresh Claude Code session for a handed-off Position in the same worktree, run `claude --model <model> -n "<Position name>" "/hold-position resume"`. Never run `/clear` on the session.
+
+<!-- /harness:claude -->
+
+<!-- harness:agy -->
+
+## Antigravity
+
+- When starting a fresh Antigravity session for a handed-off Position in the same worktree, run `agy --model <model>`, then, once it idles, `/rename <Position name>` and `/hold-position resume`. Never run `/clear` on the session.
+
+<!-- /harness:agy -->

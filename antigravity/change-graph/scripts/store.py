@@ -176,7 +176,7 @@ class DeclaredStore:
 
 
 class ChangeStore(Protocol):
-    """Protocol defining the six operations of a Change Store."""
+    """Protocol defining the seven operations of a Change Store."""
 
     @property
     def body_size_limit(self) -> int: ...
@@ -194,6 +194,13 @@ class ChangeStore(Protocol):
         *,
         product: str | None = None,
         lifecycle: Sequence[str] | None = None,
+        page_bound: int | None = None,
+    ) -> dict[str, Any]: ...
+
+    def list_children(
+        self,
+        ref: str,
+        *,
         page_bound: int | None = None,
     ) -> dict[str, Any]: ...
 
@@ -514,6 +521,38 @@ class RecordingChangeStore:
         )
         return output_payload
 
+    def list_children(
+        self,
+        ref: str,
+        *,
+        page_bound: int | None = None,
+    ) -> dict[str, Any]:
+        input_payload: dict[str, Any] = {"ref": ref}
+        if page_bound is not None:
+            input_payload["page_bound"] = page_bound
+        children: list[dict[str, Any]] = [
+            {
+                "ref": child_ref,
+                "maturity": rec["maturity"],
+                "lifecycle": rec["lifecycle"],
+            }
+            for child_ref, rec in sorted(self._records.items())
+            if rec.get("parent") == ref
+        ]
+        partial = False
+        if page_bound is not None and len(children) > page_bound:
+            children = children[:page_bound]
+            partial = True
+        output_payload: dict[str, Any] = {"children": children, "partial": partial}
+        self.calls.append(
+            {
+                "operation": "list_children",
+                "input": input_payload,
+                "output": copy.deepcopy(output_payload),
+            }
+        )
+        return copy.deepcopy(output_payload)
+
     def record_change(
         self,
         metadata: Mapping[str, Any],
@@ -537,12 +576,7 @@ class RecordingChangeStore:
             "product": str(metadata["product"]),
             "maturity": str(metadata.get("maturity", "Proposed")),
             "lifecycle": str(metadata.get("lifecycle", "Submitted")),
-            "holder": {
-                "account": self.actor,
-                "position": None,
-                "session": None,
-                "worktree": None,
-            },
+            "holder": None,
             "parent": metadata.get("parent"),
             "predecessors": list(metadata.get("predecessors", [])),
             "blockers": list(metadata.get("blockers", [])),

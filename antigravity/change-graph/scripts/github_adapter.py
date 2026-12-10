@@ -75,18 +75,13 @@ BLOCKERS_PAGE_LIMIT: Final = 100
 EDITS_PAGE_LIMIT: Final = 100
 COMMENTS_PAGE_SIZE: Final = 100
 
-# The Change Store's Lifecycle field also holds the execution statuses, which
-# no record's lifecycle takes; the form check keeps to LIFECYCLES.
-STORE_LIFECYCLE_OPTIONS: Final[frozenset[str]] = frozenset(LIFECYCLES) | {
-    "Refining",
-    "Applying",
-    "Verifying",
-}
-
+# The options change-graph writes into each single-select field. A field may hold
+# further options, such as the execution statuses of Lifecycle; only a missing
+# written option fails the check.
 EXPECTED_FIELD_OPTIONS: Final[dict[str, frozenset[str]]] = {
     "Priority": frozenset(PRIORITIES),
     "Maturity": frozenset(MATURITIES),
-    "Lifecycle": STORE_LIFECYCLE_OPTIONS,
+    "Lifecycle": frozenset(LIFECYCLES),
     "Value": frozenset(PRIMARY_VALUES),
     "Investment": frozenset(INVESTMENTS),
 }
@@ -116,7 +111,7 @@ _QUERY_ORG_FIELDS: Final = (
 _QUERY_ISSUE: Final = (
     "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){"
     "id number title body state createdAt lastEditedAt assignees(first:10){nodes{login}}"
-    " issueFieldValues(first:50){nodes{"
+    " issueFieldValues(first:50){pageInfo{hasNextPage} nodes{"
     "... on IssueFieldSingleSelectValue{name field{... on IssueFieldSingleSelect{name}}}"
     " ... on IssueFieldTextValue{value field{... on IssueFieldText{name}}}"
     " ... on IssueFieldNumberValue{value field{... on IssueFieldNumber{name}}}"
@@ -136,12 +131,21 @@ _QUERY_LIST_ISSUES: Final = (
     "query($o:String!,$r:String!,$after:String){repository(owner:$o,name:$r){"
     "issues(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{"
     "id number title body state createdAt lastEditedAt assignees(first:10){nodes{login}}"
-    " comments(last:20){nodes{id url createdAt body}}"
+    " comments(first:100){pageInfo{hasNextPage} nodes{id url createdAt body}}"
     " blockedBy(first:100){pageInfo{hasNextPage} nodes{number repository{nameWithOwner}}}"
-    " issueFieldValues(first:50){nodes{"
+    " issueFieldValues(first:50){pageInfo{hasNextPage} nodes{"
     "... on IssueFieldSingleSelectValue{name field{... on IssueFieldSingleSelect{name}}}"
     " ... on IssueFieldTextValue{value field{... on IssueFieldText{name}}}"
     " ... on IssueFieldNumberValue{value field{... on IssueFieldNumber{name}}}"
+    "}}}}}}"
+)
+_QUERY_CHILDREN: Final = (
+    "query($o:String!,$r:String!,$p:Float!,$after:String){repository(owner:$o,name:$r){"
+    "issues(first:100,after:$after,filterBy:{states:[OPEN,CLOSED],"
+    'issueFieldValues:[{fieldName:"Parent",numberValue:$p}]}){'
+    "pageInfo{hasNextPage endCursor} nodes{number state"
+    " issueFieldValues(first:50){pageInfo{hasNextPage} nodes{"
+    "... on IssueFieldSingleSelectValue{name field{... on IssueFieldSingleSelect{name}}}"
     "}}}}}}"
 )
 _MUTATION_SET_FIELDS: Final = (
@@ -274,6 +278,18 @@ def _render_yaml_comment_block(payload: Mapping[str, Any]) -> str:
             lines.append(f"{key}: {_format_yaml_scalar(str(value))}")
     lines.append("```")
     return "\n".join(lines) + "\n"
+
+
+def _field_value_nodes(issue: Mapping[str, Any], ref: str) -> list[Any]:
+    """The issue field values an issue query read, refusing a read that reached past its page."""
+    conn = issue.get("issueFieldValues") or {}
+    if (conn.get("pageInfo") or {}).get("hasNextPage"):
+        raise ChangeStoreError(
+            "partial_read",
+            f"issueFieldValues for {ref} reached past the page of {ISSUE_FIELD_VALUES_LIMIT}",
+            detail={"limit": ISSUE_FIELD_VALUES_LIMIT},
+        )
+    return list(conn.get("nodes") or [])
 
 
 def _extract_transition_comments(
@@ -456,13 +472,15 @@ class GitHubChangeStore:
                 for opt in raw_options
                 if isinstance(opt, Mapping) and opt.get("name")
             )
-            if actual != expected:
+            missing = expected - actual
+            if missing:
                 raise ChangeStoreError(
                     "store_option_mismatch",
-                    f"organization issue field {field_name!r} options {sorted(actual)} "
-                    f"differ from expected {sorted(expected)}",
+                    f"organization issue field {field_name!r} lacks the options "
+                    f"{sorted(missing)} that change-graph writes",
                     detail={
                         "field": field_name,
+                        "missing": sorted(missing),
                         "actual": sorted(actual),
                         "expected": sorted(expected),
                     },
@@ -609,13 +627,7 @@ class GitHubChangeStore:
                 f"issue {ref} has neither lastEditedAt nor createdAt",
             )
 
-        field_nodes = ((issue.get("issueFieldValues") or {}).get("nodes")) or []
-        if len(field_nodes) >= ISSUE_FIELD_VALUES_LIMIT:
-            raise ChangeStoreError(
-                "partial_read",
-                f"issueFieldValues for {ref} reached limit of {ISSUE_FIELD_VALUES_LIMIT}",
-                detail={"limit": ISSUE_FIELD_VALUES_LIMIT},
-            )
+        field_nodes = _field_value_nodes(issue, ref)
         fields: dict[str, Any] = {}
         for f_node in field_nodes:
             if not isinstance(f_node, Mapping):
@@ -699,8 +711,8 @@ class GitHubChangeStore:
         }
 
     @staticmethod
-    def _extract_issue_fields(issue: Mapping[str, Any]) -> dict[str, Any]:
-        field_nodes = ((issue.get("issueFieldValues") or {}).get("nodes")) or []
+    def _extract_issue_fields(issue: Mapping[str, Any], ref: str) -> dict[str, Any]:
+        field_nodes = _field_value_nodes(issue, ref)
         fields: dict[str, Any] = {}
         for f_node in field_nodes:
             if not isinstance(f_node, Mapping):
@@ -996,7 +1008,20 @@ class GitHubChangeStore:
                 for issue in conn.get("nodes") or []:
                     if not isinstance(issue, Mapping):
                         continue
-                    comment_nodes = ((issue.get("comments") or {}).get("nodes")) or []
+                    comments_conn = issue.get("comments") or {}
+                    comment_nodes = comments_conn.get("nodes") or []
+                    issue_number = issue.get("number")
+                    if (comments_conn.get("pageInfo") or {}).get(
+                        "hasNextPage"
+                    ) and isinstance(issue_number, int):
+                        try:
+                            comment_nodes = self._read_all_comments(
+                                issue_number, scratch_dir=scratch_dir
+                            )
+                        except ChangeStoreError as error:
+                            if error.code != "partial_read":
+                                raise
+                            any_partial = True
                     transitions = _extract_transition_comments(comment_nodes)
                     blocked_conn = issue.get("blockedBy") or {}
                     blocked_page_info = blocked_conn.get("pageInfo") or {}
@@ -1015,11 +1040,17 @@ class GitHubChangeStore:
                         )
                         if isinstance(b_num, int):
                             blockers.append(f"{repo_slug}#{b_num}")
-                    rec = self._map_issue_to_record(
-                        issue,
-                        blockers=blockers,
-                        transitions=transitions,
-                    )
+                    try:
+                        rec = self._map_issue_to_record(
+                            issue,
+                            blockers=blockers,
+                            transitions=transitions,
+                        )
+                    except ChangeStoreError as error:
+                        if error.code != "partial_read":
+                            raise
+                        any_partial = True
+                        continue
                     if product is not None and rec["product"] != product:
                         continue
                     if (
@@ -1036,6 +1067,59 @@ class GitHubChangeStore:
                 if not after:
                     return {"records": records, "partial": True}
             return {"records": records, "partial": any_partial or has_next}
+
+        return self._run_with_scratch(_do)
+
+    def list_children(
+        self,
+        ref: str,
+        *,
+        page_bound: int | None = None,
+    ) -> dict[str, Any]:
+        _, _, parent_number = _parse_change_ref(ref, self.repository)
+        limit = page_bound if page_bound is not None else self._page_bound
+        if limit < 1:
+            raise ValueError("page_bound must be at least 1")
+
+        def _do(scratch_dir: Path) -> dict[str, Any]:
+            children: list[dict[str, Any]] = []
+            after: str | None = None
+            pages = 0
+            while pages < limit:
+                pages += 1
+                data = self._graphql(
+                    _QUERY_CHILDREN,
+                    {
+                        "o": self.owner,
+                        "r": self.repo_name,
+                        "p": parent_number,
+                        "after": after,
+                    },
+                    scratch_dir=scratch_dir,
+                )
+                conn = (data.get("repository") or {}).get("issues") or {}
+                for issue in conn.get("nodes") or []:
+                    if not isinstance(issue, Mapping):
+                        continue
+                    number = issue.get("number")
+                    if not isinstance(number, int):
+                        continue
+                    child_ref = f"{self.repository}#{number}"
+                    fields = self._extract_issue_fields(issue, child_ref)
+                    children.append(
+                        {
+                            "ref": child_ref,
+                            "maturity": str(fields.get("Maturity") or ""),
+                            "lifecycle": str(fields.get("Lifecycle") or ""),
+                        }
+                    )
+                page_info = conn.get("pageInfo") or {}
+                if not page_info.get("hasNextPage"):
+                    return {"children": children, "partial": False}
+                after = page_info.get("endCursor")
+                if not after:
+                    return {"children": children, "partial": True}
+            return {"children": children, "partial": True}
 
         return self._run_with_scratch(_do)
 
@@ -1166,7 +1250,7 @@ class GitHubChangeStore:
                 )
 
             org_fields = self._read_org_fields(scratch_dir=scratch_dir)
-            existing_fields = self._extract_issue_fields(issue_node)
+            existing_fields = self._extract_issue_fields(issue_node, ref)
             field_inputs = self._build_field_mutation_inputs(
                 patch, org_fields, existing_fields=existing_fields
             )
@@ -1279,16 +1363,14 @@ class GitHubChangeStore:
             )
 
             current_lifecycle: str | None = None
-            raw_field_values = issue_node.get("issueFieldValues")
-            if isinstance(raw_field_values, Mapping):
-                for fv in raw_field_values.get("nodes") or ():
-                    if (
-                        isinstance(fv, Mapping)
-                        and isinstance(fv.get("field"), Mapping)
-                        and fv["field"].get("name") == "Lifecycle"
-                        and isinstance(fv.get("name"), str)
-                    ):
-                        current_lifecycle = fv["name"]
+            for fv in _field_value_nodes(issue_node, ref):
+                if (
+                    isinstance(fv, Mapping)
+                    and isinstance(fv.get("field"), Mapping)
+                    and fv["field"].get("name") == "Lifecycle"
+                    and isinstance(fv.get("name"), str)
+                ):
+                    current_lifecycle = fv["name"]
 
             field_patch: dict[str, Any] = {}
             if transition in ("advance", "lower"):

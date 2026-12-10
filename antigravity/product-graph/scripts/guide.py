@@ -1,4 +1,4 @@
-"""Render and verify the Base Guide above `## This repository` in CLAUDE.md and AGENTS.md."""
+"""Render and verify canonical AGENTS.md with thin CLAUDE.md and GEMINI.md deltas."""
 
 from __future__ import annotations
 
@@ -17,12 +17,16 @@ if _SCRIPTS_DIR not in sys.path:
 
 from runtime import CommandRunner, default_runner
 
-BUDGET_BYTES: Final = 32_768
-ROOT_GUIDE_FILES: Final[tuple[str, str]] = ("CLAUDE.md", "AGENTS.md")
+BUDGET_BYTES: Final = 24_000
+AGENTS_FILE: Final = "AGENTS.md"
+CLAUDE_FILE: Final = "CLAUDE.md"
+GEMINI_FILE: Final = "GEMINI.md"
+ROOT_GUIDE_FILES: Final[tuple[str, str, str]] = (AGENTS_FILE, CLAUDE_FILE, GEMINI_FILE)
 PRODUCT_PART_LINE: Final = b"## This repository"
 PRODUCT_PART_RELPATH: Final = Path("spx") / "local" / "product-part.md"
 VALID_VISIBILITIES: Final[tuple[str, str]] = ("public", "private")
 DEFAULT_VISIBILITY: Final = "public"
+VALID_HARNESSES: Final[tuple[str, str]] = ("claude", "agy")
 BUNDLED_BASE_GUIDE: Final = (
     Path(__file__).resolve().parents[1]
     / "skills"
@@ -30,6 +34,11 @@ BUNDLED_BASE_GUIDE: Final = (
     / "assets"
     / "base-guide.md"
 )
+
+_HARNESS_OPEN_RE: Final = re.compile(r"^[ \t]*<!-- harness:(claude|agy) -->[ \t]*$")
+_HARNESS_CLOSE_RE: Final = re.compile(r"^[ \t]*<!-- /harness:(claude|agy) -->[ \t]*$")
+_HARNESS_ANY_RE: Final = re.compile(r"<!--\s*/?harness(?::|\b)")
+_MULTI_NEWLINE_RE: Final = re.compile(r"\n{3,}")
 
 PRIVACY_PATTERNS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
     (
@@ -72,7 +81,7 @@ _FRONT_MATTER_KEY_RE: Final = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 class GuideError(RuntimeError):
-    """Raised when root guides fail shape validation, privacy, visibility, or drift checks."""
+    """Raised when root guides fail shape validation, privacy, visibility, budget, or drift checks."""
 
     def __init__(
         self,
@@ -100,12 +109,22 @@ class GuideError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class BaseGuideParts:
+    """Bundled Base Guide split into harness-neutral common prefix and harness-specific spans."""
+
+    common_prefix: bytes
+    claude_spans: str
+    agy_spans: str
+
+
+@dataclass(frozen=True)
 class FileBudget:
-    """Measured byte size of one root guide file against the 32768-byte budget."""
+    """Measured byte size of one root guide file against the 24000-byte ceiling."""
 
     name: str
     size_bytes: int
     budget_bytes: int = BUDGET_BYTES
+    missing: bool = False
 
     @property
     def overage_bytes(self) -> int:
@@ -117,9 +136,12 @@ class FileBudget:
             "sizeBytes": self.size_bytes,
             "budgetBytes": self.budget_bytes,
             "overageBytes": self.overage_bytes,
+            "missing": self.missing,
         }
 
     def format_line(self) -> str:
+        if self.missing:
+            return f"{self.name}: missing (0 / {self.budget_bytes} bytes)"
         base = f"{self.name}: {self.size_bytes} / {self.budget_bytes} bytes"
         if self.overage_bytes > 0:
             return f"{base} (overage: {self.overage_bytes} bytes)"
@@ -128,7 +150,7 @@ class FileBudget:
 
 @dataclass(frozen=True)
 class PrivacyFinding:
-    """One privacy-guard match in a Base Guide or Product Part."""
+    """One privacy-guard match in a Base Guide, Product Part, or rendered root guide."""
 
     file: str
     line: int
@@ -163,6 +185,96 @@ def scan_privacy(raw: bytes, *, filename: str, start_line: int = 1) -> list[Priv
                     )
                 )
     return findings
+
+
+def split_base_guide(raw: bytes, *, filename: str = "base-guide.md") -> BaseGuideParts:
+    """Split a Base Guide into harness-neutral common prefix, Claude spans, and Antigravity spans."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise GuideError(
+            "shape_refused",
+            f"{filename}: invalid UTF-8 in Base Guide",
+            files=(filename,),
+        ) from exc
+
+    common_lines: list[str] = []
+    blocks: dict[str, list[str]] = {"claude": [], "agy": []}
+    active_harness: str | None = None
+    active_open_line = 0
+    current_block: list[str] = []
+    saw_blocks = False
+
+    for line_no, line in enumerate(text.splitlines(keepends=True), start=1):
+        stripped = line.rstrip("\r\n")
+        open_match = _HARNESS_OPEN_RE.match(stripped)
+        close_match = _HARNESS_CLOSE_RE.match(stripped)
+
+        if open_match is not None:
+            harness = open_match.group(1)
+            if active_harness is not None:
+                raise GuideError(
+                    "shape_refused",
+                    f"{filename}:{line_no}: nested harness marker '<!-- harness:{harness} -->' inside '{active_harness}' block opened at line {active_open_line}",
+                    files=(filename,),
+                )
+            active_harness = harness
+            active_open_line = line_no
+            current_block = []
+            saw_blocks = True
+            continue
+
+        if close_match is not None:
+            harness = close_match.group(1)
+            if active_harness is None:
+                raise GuideError(
+                    "shape_refused",
+                    f"{filename}:{line_no}: stray closing harness marker '<!-- /harness:{harness} -->'",
+                    files=(filename,),
+                )
+            if active_harness != harness:
+                raise GuideError(
+                    "shape_refused",
+                    f"{filename}:{line_no}: mismatched closing marker '<!-- /harness:{harness} -->' for '{active_harness}' block opened at line {active_open_line}",
+                    files=(filename,),
+                )
+            block_text = "".join(current_block).replace("\r\n", "\n").strip()
+            if block_text:
+                blocks[active_harness].append(block_text)
+            active_harness = None
+            active_open_line = 0
+            current_block = []
+            continue
+
+        if _HARNESS_ANY_RE.search(stripped) is not None:
+            raise GuideError(
+                "shape_refused",
+                f"{filename}:{line_no}: malformed or unrecognized harness marker line",
+                files=(filename,),
+            )
+
+        if active_harness is not None:
+            current_block.append(line)
+        else:
+            common_lines.append(line)
+
+    if active_harness is not None:
+        raise GuideError(
+            "shape_refused",
+            f"{filename}:{active_open_line}: unclosed harness marker '<!-- harness:{active_harness} -->'",
+            files=(filename,),
+        )
+
+    common_text = "".join(common_lines)
+    if saw_blocks:
+        common_text = _MULTI_NEWLINE_RE.sub("\n\n", common_text.replace("\r\n", "\n"))
+    common_prefix = (common_text.rstrip("\r\n") + "\n\n").encode("utf-8")
+
+    return BaseGuideParts(
+        common_prefix=common_prefix,
+        claude_spans="\n\n".join(blocks["claude"]),
+        agy_spans="\n\n".join(blocks["agy"]),
+    )
 
 
 def _find_product_part_offset(raw: bytes) -> int | None:
@@ -301,14 +413,39 @@ def parse_product_part_source(
     return declared_visibility, body[heading_offset:], heading_line
 
 
-def expected_base_prefix(base_guide_bytes: bytes) -> bytes:
-    """Normalize the bundled Base Guide prefix that precedes `## This repository`."""
-    return base_guide_bytes.rstrip(b"\r\n") + b"\n\n"
+def expected_base_prefix(base_guide_bytes: bytes, *, filename: str = "base-guide.md") -> bytes:
+    """Return the normalized harness-neutral common Base Guide prefix preceding `## This repository`."""
+    return split_base_guide(base_guide_bytes, filename=filename).common_prefix
 
 
-def render_root_guide(base_guide_bytes: bytes, product_part_bytes: bytes) -> bytes:
-    """Render a full root guide preserving every byte of the Product Part untouched."""
-    return expected_base_prefix(base_guide_bytes) + product_part_bytes
+def render_agents_guide(common_prefix: bytes, product_part_bytes: bytes) -> bytes:
+    """Render canonical harness-neutral AGENTS.md preserving every byte of the Product Part."""
+    return common_prefix + product_part_bytes
+
+
+def render_claude_guide(claude_spans: str) -> bytes:
+    """Render thin CLAUDE.md starting with `@AGENTS.md` plus Claude-specific spans only."""
+    if claude_spans:
+        return f"@AGENTS.md\n\n{claude_spans}\n".encode()
+    return b"@AGENTS.md\n"
+
+
+def render_gemini_guide(agy_spans: str) -> bytes | None:
+    """Render thin GEMINI.md holding Antigravity spans only (or None when empty)."""
+    if agy_spans:
+        return f"{agy_spans}\n".encode()
+    return None
+
+
+def render_root_guide(
+    base_guide_bytes: bytes,
+    product_part_bytes: bytes,
+    *,
+    filename: str = "base-guide.md",
+) -> bytes:
+    """Render canonical AGENTS.md from a Base Guide and verbatim Product Part."""
+    parts = split_base_guide(base_guide_bytes, filename=filename)
+    return render_agents_guide(parts.common_prefix, product_part_bytes)
 
 
 def _load_bundled_base_guide(base_guide_path: Path | None) -> tuple[bytes, str]:
@@ -322,37 +459,18 @@ def _load_bundled_base_guide(base_guide_path: Path | None) -> tuple[bytes, str]:
     return target.read_bytes(), target.name
 
 
-def _read_and_validate_root_guides(
-    repo: Path,
-) -> dict[str, tuple[bytes, bytes, bytes]]:
-    """Read both root guides and verify existence and exact `## This repository` line."""
-    missing: list[str] = []
-    for name in ROOT_GUIDE_FILES:
-        if not (repo / name).is_file():
-            missing.append(name)
-    if missing:
+def _read_fallback_agents(repo: Path) -> tuple[bytes, bytes, bytes]:
+    """Read existing AGENTS.md when spx/local/product-part.md is absent, verifying shape."""
+    agents_path = repo / AGENTS_FILE
+    if not agents_path.is_file():
         raise GuideError(
             "shape_refused",
-            f"missing root guide file(s): {', '.join(missing)}",
-            files=missing,
+            f"missing root guide file: {AGENTS_FILE}",
+            files=(AGENTS_FILE,),
         )
-
-    parsed: dict[str, tuple[bytes, bytes, bytes]] = {}
-    bad_shape: list[str] = []
-    for name in ROOT_GUIDE_FILES:
-        raw = (repo / name).read_bytes()
-        offset = _find_product_part_offset(raw)
-        if offset is None:
-            bad_shape.append(name)
-        else:
-            parsed[name] = (raw, raw[:offset], raw[offset:])
-    if bad_shape:
-        raise GuideError(
-            "shape_refused",
-            f"missing '## This repository' line in: {', '.join(bad_shape)}",
-            files=bad_shape,
-        )
-    return parsed
+    raw = agents_path.read_bytes()
+    base_part, prod_part = split_root_guide(raw, filename=AGENTS_FILE)
+    return raw, base_part, prod_part
 
 
 def _resolve_visibility(
@@ -417,16 +535,18 @@ def verify_remote_visibility(
 def _enforce_public_privacy(
     *,
     visibility: str,
-    base_bytes: bytes,
-    base_name: str,
-    product_parts: Sequence[tuple[str, bytes, int]],
+    sources: Sequence[tuple[str, bytes, int]],
 ) -> None:
     if visibility != "public":
         return
     findings: list[PrivacyFinding] = []
-    findings.extend(scan_privacy(base_bytes, filename=base_name, start_line=1))
-    for fname, raw, start_line in product_parts:
-        findings.extend(scan_privacy(raw, filename=fname, start_line=start_line))
+    seen: set[tuple[str, int, str, str]] = set()
+    for fname, raw, start_line in sources:
+        for finding in scan_privacy(raw, filename=fname, start_line=start_line):
+            key = (finding.file, finding.line, finding.rule, finding.match)
+            if key not in seen:
+                seen.add(key)
+                findings.append(finding)
     if findings:
         files = tuple(dict.fromkeys(f.file for f in findings))
         summary = "; ".join(f.format_line() for f in findings)
@@ -446,21 +566,24 @@ def check_guides(
     verify_remote: bool = False,
     runner: CommandRunner | None = None,
 ) -> dict[str, Any]:
-    """Check CLAUDE.md and AGENTS.md against the bundled Base Guide and Product Part without writing."""
+    """Check AGENTS.md, CLAUDE.md, and GEMINI.md against the bundled Base Guide and Product Part."""
     base_bytes, base_name = _load_bundled_base_guide(base_guide_path)
-    expected_prefix = expected_base_prefix(base_bytes)
+    parts = split_base_guide(base_bytes, filename=base_name)
 
     product_part_file = repo / PRODUCT_PART_RELPATH
     source_rel = PRODUCT_PART_RELPATH.as_posix()
     fm_visibility: str | None = None
     source_product_bytes: bytes | None = None
     source_start_line = 1
+    fallback_agents: tuple[bytes, bytes, bytes] | None = None
 
     if product_part_file.is_file():
         fm_visibility, source_product_bytes, source_start_line = parse_product_part_source(
             product_part_file.read_bytes(),
             filename=source_rel,
         )
+    else:
+        fallback_agents = _read_fallback_agents(repo)
 
     effective_visibility = _resolve_visibility(
         explicit=visibility,
@@ -470,58 +593,133 @@ def check_guides(
     if verify_remote:
         verify_remote_visibility(repo, visibility=effective_visibility, runner=runner)
 
-    parsed = _read_and_validate_root_guides(repo)
+    expected_product_bytes = (
+        source_product_bytes
+        if source_product_bytes is not None
+        else fallback_agents[2]  # type: ignore[index]
+    )
+    expected_agents = render_agents_guide(parts.common_prefix, expected_product_bytes)
+    expected_claude = render_claude_guide(parts.claude_spans)
+    expected_gemini = render_gemini_guide(parts.agy_spans)
 
+    agents_path = repo / AGENTS_FILE
+    claude_path = repo / CLAUDE_FILE
+    gemini_path = repo / GEMINI_FILE
+
+    disk_agents = agents_path.read_bytes() if agents_path.is_file() else None
+    disk_claude = claude_path.read_bytes() if claude_path.is_file() else None
+    disk_gemini = gemini_path.read_bytes() if gemini_path.is_file() else None
+
+    privacy_sources: list[tuple[str, bytes, int]] = [(base_name, base_bytes, 1)]
     if source_product_bytes is not None:
-        privacy_sources: list[tuple[str, bytes, int]] = [
-            (source_rel, source_product_bytes, source_start_line)
-        ]
-    else:
-        privacy_sources = [
-            (
-                name,
-                parsed[name][2],
-                parsed[name][1].decode("utf-8", errors="replace").count("\n") + 1,
-            )
-            for name in ROOT_GUIDE_FILES
-        ]
+        privacy_sources.append((source_rel, source_product_bytes, source_start_line))
+    elif fallback_agents is not None:
+        fb_start = fallback_agents[1].decode("utf-8", errors="replace").count("\n") + 1
+        privacy_sources.append((AGENTS_FILE, fallback_agents[2], fb_start))
+
+    privacy_sources.append((AGENTS_FILE, expected_agents, 1))
+    privacy_sources.append((CLAUDE_FILE, expected_claude, 1))
+    if expected_gemini is not None:
+        privacy_sources.append((GEMINI_FILE, expected_gemini, 1))
+
+    if disk_agents is not None:
+        privacy_sources.append((AGENTS_FILE, disk_agents, 1))
+    if disk_claude is not None:
+        privacy_sources.append((CLAUDE_FILE, disk_claude, 1))
+    if disk_gemini is not None:
+        privacy_sources.append((GEMINI_FILE, disk_gemini, 1))
 
     _enforce_public_privacy(
         visibility=effective_visibility,
-        base_bytes=base_bytes,
-        base_name=base_name,
-        product_parts=privacy_sources,
+        sources=privacy_sources,
     )
 
-    budgets = [
-        FileBudget(name=name, size_bytes=len(parsed[name][0]))
-        for name in ROOT_GUIDE_FILES
-    ]
-
+    budgets: list[FileBudget] = []
     drifted_files: list[str] = []
+    over_budget_files: list[str] = []
     reasons: list[str] = []
-    for name in ROOT_GUIDE_FILES:
-        _, base_part, prod_part = parsed[name]
-        if base_part != expected_prefix:
-            drifted_files.append(name)
-            reasons.append(f"{name}: Base Guide differs from bundled Base Guide")
-        if source_product_bytes is not None and prod_part != source_product_bytes:
-            if name not in drifted_files:
-                drifted_files.append(name)
-            reasons.append(f"{name}: Product Part differs from {source_rel}")
 
-    claude_product = parsed["CLAUDE.md"][2]
-    agents_product = parsed["AGENTS.md"][2]
-    product_part_differs = claude_product != agents_product
-    if product_part_differs:
-        for name in ROOT_GUIDE_FILES:
-            if name not in drifted_files:
-                drifted_files.append(name)
-        reasons.append(
-            "CLAUDE.md and AGENTS.md differ at or below '## This repository'"
+    def _mark_drift(fname: str, reason: str) -> None:
+        if fname not in drifted_files:
+            drifted_files.append(fname)
+        reasons.append(reason)
+
+    # 1. AGENTS.md
+    if disk_agents is None:
+        budgets.append(FileBudget(name=AGENTS_FILE, size_bytes=0, missing=True))
+        _mark_drift(AGENTS_FILE, f"{AGENTS_FILE}: missing")
+    else:
+        fb_agents = FileBudget(name=AGENTS_FILE, size_bytes=len(disk_agents))
+        budgets.append(fb_agents)
+        offset = _find_product_part_offset(disk_agents)
+        if offset is None:
+            _mark_drift(AGENTS_FILE, f"{AGENTS_FILE}: missing '## This repository' line")
+        else:
+            disk_prefix = disk_agents[:offset]
+            disk_prod = disk_agents[offset:]
+            if disk_prefix != parts.common_prefix:
+                _mark_drift(
+                    AGENTS_FILE,
+                    f"{AGENTS_FILE}: Base Guide differs from bundled harness-neutral Base Guide",
+                )
+            if source_product_bytes is not None and disk_prod != source_product_bytes:
+                _mark_drift(
+                    AGENTS_FILE,
+                    f"{AGENTS_FILE}: Product Part differs from {source_rel}",
+                )
+        if fb_agents.overage_bytes > 0:
+            over_budget_files.append(AGENTS_FILE)
+
+    # 2. CLAUDE.md
+    if disk_claude is None:
+        budgets.append(FileBudget(name=CLAUDE_FILE, size_bytes=0, missing=True))
+        _mark_drift(CLAUDE_FILE, f"{CLAUDE_FILE}: missing")
+    else:
+        fb_claude = FileBudget(name=CLAUDE_FILE, size_bytes=len(disk_claude))
+        budgets.append(fb_claude)
+        if disk_claude != expected_claude:
+            _mark_drift(
+                CLAUDE_FILE,
+                f"{CLAUDE_FILE}: differs from expected thin Claude delta",
+            )
+        if fb_claude.overage_bytes > 0:
+            over_budget_files.append(CLAUDE_FILE)
+
+    # 3. GEMINI.md
+    if expected_gemini is not None:
+        if disk_gemini is None:
+            budgets.append(FileBudget(name=GEMINI_FILE, size_bytes=0, missing=True))
+            _mark_drift(GEMINI_FILE, f"{GEMINI_FILE}: missing")
+        else:
+            fb_gemini = FileBudget(name=GEMINI_FILE, size_bytes=len(disk_gemini))
+            budgets.append(fb_gemini)
+            if disk_gemini != expected_gemini:
+                _mark_drift(
+                    GEMINI_FILE,
+                    f"{GEMINI_FILE}: differs from expected thin Antigravity delta",
+                )
+            if fb_gemini.overage_bytes > 0:
+                over_budget_files.append(GEMINI_FILE)
+    elif disk_gemini is not None:
+        fb_unexpected = FileBudget(name=GEMINI_FILE, size_bytes=len(disk_gemini))
+        budgets.append(fb_unexpected)
+        _mark_drift(
+            GEMINI_FILE,
+            f"{GEMINI_FILE}: unexpected file exists on disk when Antigravity spans are empty",
         )
+        if fb_unexpected.overage_bytes > 0:
+            over_budget_files.append(GEMINI_FILE)
 
-    passed = not drifted_files
+    budget_reasons: list[str] = []
+    if over_budget_files:
+        budget_by_name = {b.name: b for b in budgets}
+        for fname in over_budget_files:
+            fb = budget_by_name[fname]
+            budget_reasons.append(f"budget_exceeded: {fb.format_line()}")
+        reasons.extend(budget_reasons)
+
+    error_code = "budget_exceeded" if over_budget_files else None
+    passed = not drifted_files and not over_budget_files
     return {
         "command": "check",
         "passed": passed,
@@ -529,7 +727,8 @@ def check_guides(
         "budgetBytes": BUDGET_BYTES,
         "files": [b.to_dict() for b in budgets],
         "driftedFiles": drifted_files,
-        "productPartDiffers": product_part_differs,
+        "overBudgetFiles": over_budget_files,
+        "errorCode": error_code,
         "reasons": reasons,
     }
 
@@ -542,64 +741,80 @@ def write_guides(
     verify_remote: bool = False,
     runner: CommandRunner | None = None,
 ) -> dict[str, Any]:
-    """Render CLAUDE.md and AGENTS.md byte-identical from bundled Base Guide and Product Part."""
+    """Render canonical AGENTS.md plus thin CLAUDE.md and GEMINI.md deltas from Base Guide and Product Part."""
     base_bytes, base_name = _load_bundled_base_guide(base_guide_path)
+    parts = split_base_guide(base_bytes, filename=base_name)
 
     product_part_file = repo / PRODUCT_PART_RELPATH
     source_rel = PRODUCT_PART_RELPATH.as_posix()
     fm_visibility: str | None = None
     product_part_bytes: bytes
-    privacy_sources: list[tuple[str, bytes, int]]
+    product_source_meta: tuple[str, bytes, int]
 
     if product_part_file.is_file():
         fm_visibility, product_part_bytes, source_start_line = parse_product_part_source(
             product_part_file.read_bytes(),
             filename=source_rel,
         )
-        privacy_sources = [(source_rel, product_part_bytes, source_start_line)]
+        product_source_meta = (source_rel, product_part_bytes, source_start_line)
     else:
-        parsed = _read_and_validate_root_guides(repo)
-        claude_product = parsed["CLAUDE.md"][2]
-        agents_product = parsed["AGENTS.md"][2]
-        if claude_product != agents_product:
-            raise GuideError(
-                "product_part_mismatch",
-                "CLAUDE.md and AGENTS.md differ at or below '## This repository'; refusing to write",
-                files=ROOT_GUIDE_FILES,
-            )
-        product_part_bytes = claude_product
-        start_line = parsed["CLAUDE.md"][1].decode("utf-8", errors="replace").count("\n") + 1
-        privacy_sources = [("CLAUDE.md", claude_product, start_line)]
+        _, agents_prefix, product_part_bytes = _read_fallback_agents(repo)
+        start_line = agents_prefix.decode("utf-8", errors="replace").count("\n") + 1
+        product_source_meta = (AGENTS_FILE, product_part_bytes, start_line)
 
     effective_visibility = _resolve_visibility(
         explicit=visibility,
         front_matter=fm_visibility,
     )
 
+    rendered_targets: list[tuple[str, bytes]] = [
+        (AGENTS_FILE, render_agents_guide(parts.common_prefix, product_part_bytes)),
+        (CLAUDE_FILE, render_claude_guide(parts.claude_spans)),
+    ]
+    rendered_gemini = render_gemini_guide(parts.agy_spans)
+    if rendered_gemini is not None:
+        rendered_targets.append((GEMINI_FILE, rendered_gemini))
+
+    privacy_sources: list[tuple[str, bytes, int]] = [
+        (base_name, base_bytes, 1),
+        product_source_meta,
+    ]
+    for fname, content in rendered_targets:
+        privacy_sources.append((fname, content, 1))
+
     _enforce_public_privacy(
         visibility=effective_visibility,
-        base_bytes=base_bytes,
-        base_name=base_name,
-        product_parts=privacy_sources,
+        sources=privacy_sources,
     )
 
     if verify_remote:
         verify_remote_visibility(repo, visibility=effective_visibility, runner=runner)
 
-    rendered = render_root_guide(base_bytes, product_part_bytes)
-    for name in ROOT_GUIDE_FILES:
-        (repo / name).write_bytes(rendered)
+    budgets = [FileBudget(name=fname, size_bytes=len(content)) for fname, content in rendered_targets]
+    over_budget = [b for b in budgets if b.overage_bytes > 0]
+    if over_budget:
+        summary = "; ".join(b.format_line() for b in over_budget)
+        raise GuideError(
+            "budget_exceeded",
+            f"root guide budget ceiling ({BUDGET_BYTES} bytes) exceeded: {summary}",
+            files=[b.name for b in over_budget],
+            detail={
+                "budgetBytes": BUDGET_BYTES,
+                "files": [b.to_dict() for b in budgets],
+                "overBudgetFiles": [b.name for b in over_budget],
+            },
+        )
 
-    budgets = [
-        FileBudget(name=name, size_bytes=len(rendered)) for name in ROOT_GUIDE_FILES
-    ]
+    for fname, content in rendered_targets:
+        (repo / fname).write_bytes(content)
+
     return {
         "command": "write",
         "passed": True,
         "visibility": effective_visibility,
         "budgetBytes": BUDGET_BYTES,
         "files": [b.to_dict() for b in budgets],
-        "written": list(ROOT_GUIDE_FILES),
+        "written": [fname for fname, _ in rendered_targets],
     }
 
 
@@ -610,6 +825,7 @@ def _format_text_report(report: dict[str, Any]) -> str:
             name=str(entry["file"]),
             size_bytes=int(entry["sizeBytes"]),
             budget_bytes=int(entry["budgetBytes"]),
+            missing=bool(entry.get("missing", False)),
         )
         lines.append(fb.format_line())
     if report.get("passed"):
@@ -618,16 +834,28 @@ def _format_text_report(report: dict[str, Any]) -> str:
         )
     else:
         for reason in report.get("reasons", []):
-            lines.append(f"drift: {reason}")
-        lines.append(
-            f"guide {report['command']}: FAILED ({', '.join(report.get('driftedFiles', []))})"
+            if str(reason).startswith("budget_exceeded:"):
+                lines.append(str(reason))
+            else:
+                lines.append(f"drift: {reason}")
+        failed_items = list(
+            dict.fromkeys(
+                [
+                    *report.get("driftedFiles", []),
+                    *report.get("overBudgetFiles", []),
+                ]
+            )
         )
+        suffix = f" ({', '.join(failed_items)})" if failed_items else ""
+        if report.get("errorCode"):
+            suffix = f" [{report['errorCode']}]{suffix}"
+        lines.append(f"guide {report['command']}: FAILED{suffix}")
     return "\n".join(lines)
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Render or check the bundled Base Guide in CLAUDE.md and AGENTS.md."
+        description="Render or check canonical AGENTS.md with thin CLAUDE.md and GEMINI.md deltas."
     )
     sub = parser.add_subparsers(dest="command", required=True)
     for cmd in ("check", "write"):

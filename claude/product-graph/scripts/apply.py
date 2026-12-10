@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -101,6 +102,33 @@ def _git_checked(
         detail = (proc.stderr or proc.stdout).strip()
         raise ApplyError(f"git {' '.join(args)} failed: {detail}")
     return proc.stdout
+
+
+def _paths_to_add(
+    repo: Path,
+    paths: Sequence[str],
+    *,
+    runner: CommandRunner,
+) -> tuple[str, ...]:
+    """Return the named paths `git add` must stage, leaving out each whose deletion is already staged.
+
+    A path stands in the index or the working tree, a symlink whose target is absent
+    included, and `git add` stages its addition, change or deletion. A path in neither,
+    which the head commit holds, is a deletion already staged, as `git rm` leaves it, and
+    needs no `git add`. A path in none of the three names nothing to commit.
+    """
+    to_add: list[str] = []
+    for path in paths:
+        in_index = _git_checked(["ls-files", "--cached", "--", path], repo=repo, runner=runner).strip()
+        if in_index or os.path.lexists(repo / path):
+            to_add.append(path)
+            continue
+        in_head = _git(["ls-tree", "--name-only", "HEAD", "--", path], repo=repo, runner=runner)
+        if in_head.returncode != 0 or not in_head.stdout.strip():
+            raise ApplyError(
+                f"path {path!r} stands in neither the working tree, the index nor the head commit"
+            )
+    return tuple(to_add)
 
 
 def _contains_agent_identity(text: str) -> str | None:
@@ -334,10 +362,12 @@ def commit_atomic(
     if not verification_state.strip():
         raise ApplyError("verification_state must be recorded on commit")
 
-    add_proc = _git(["add", "--", *cleaned_paths], repo=repo, runner=runner)
-    if add_proc.returncode != 0:
-        detail = (add_proc.stderr or add_proc.stdout).strip()
-        raise ApplyError(f"git add failed: {detail}")
+    to_add = _paths_to_add(repo, cleaned_paths, runner=runner)
+    if to_add:
+        add_proc = _git(["add", "--", *to_add], repo=repo, runner=runner)
+        if add_proc.returncode != 0:
+            detail = (add_proc.stderr or add_proc.stdout).strip()
+            raise ApplyError(f"git add failed: {detail}")
 
     msg_file = write_payload_file(
         scratch_dir, "commit-message.txt", stripped_msg + "\n"

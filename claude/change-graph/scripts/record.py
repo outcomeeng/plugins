@@ -538,6 +538,20 @@ def _git_show_optional(
         return None
 
 
+def _git_show_text(
+    repo_root: Path,
+    rev: str,
+    rel_path: str,
+    *,
+    runner: CommandRunner,
+) -> str | None:
+    """Return a Base file's content, or None when it is absent or not UTF-8 text."""
+    try:
+        return _git_show_optional(repo_root, rev, rel_path, runner=runner)
+    except UnicodeDecodeError:
+        return None
+
+
 def _git_blob_oid(
     repo_root: Path,
     rev: str,
@@ -706,7 +720,7 @@ def _sweep_base_references(
             continue
         if _is_skipped_dated_history(rel_path, dated_history_globs):
             continue
-        content = _git_show_optional(repo_root, base_sha, rel_path, runner=runner)
+        content = _git_show_text(repo_root, base_sha, rel_path, runner=runner)
         if content is None:
             continue
 

@@ -87,7 +87,7 @@ The `design` command group uses the assets shipped under this skill directory:
    python3 "${CLAUDE_SKILL_DIR}/../../scripts/transitions.py" claim --repo <repo-root> --ref <change-ref> --harness <harness> --session <session-id> --position <position> --machine <machine> --worktree <worktree> --scratch-dir <scratch>
    ```
 
-   - Result: holder set on the Change, one fenced YAML Transition comment posted, and `design` plus all metadata keys preserved.
+   - Result: holder set on the Change, one fenced YAML Transition comment posted, and `design` plus all metadata keys preserved; a claim of a Change another holder holds is refused with `held_change`, and of a Change that is not `Available` with `not_available`.
 
 ## transition release
 
@@ -96,10 +96,10 @@ The `design` command group uses the assets shipped under this skill directory:
 2. **Release the Change.** Run:
 
    ```bash
-   python3 "${CLAUDE_SKILL_DIR}/../../scripts/transitions.py" release --repo <repo-root> --ref <change-ref> --harness <harness> --session <session-id> --handoff-file <scratch>/handoff.json --scratch-dir <scratch>
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/transitions.py" release --repo <repo-root> --ref <change-ref> --harness <harness> --session <session-id> --position <position> --handoff-file <scratch>/handoff.json --scratch-dir <scratch>
    ```
 
-   - Result: holder cleared, `Submitted` Change returned to `Available`, one fenced YAML Transition comment posted carrying `handoff`, and `design` preserved.
+   - Result: holder cleared, `Submitted` Change returned to `Available`, one fenced YAML Transition comment posted carrying `handoff`, and `design` preserved; a caller that is not the holder (another Position, or another session where the holder names no Position) is refused with `not_holder`.
 
 ## transition submit
 
@@ -108,10 +108,10 @@ The `design` command group uses the assets shipped under this skill directory:
 2. **Submit the Change.** Run:
 
    ```bash
-   python3 "${CLAUDE_SKILL_DIR}/../../scripts/transitions.py" submit --repo <repo-root> --ref <change-ref> --harness <harness> --session <session-id> --scratch-dir <scratch>
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/transitions.py" submit --repo <repo-root> --ref <change-ref> --harness <harness> --session <session-id> --position <position> --scratch-dir <scratch>
    ```
 
-   - Result: Lifecycle set to `Submitted` with Maturity and `design` preserved and one fenced YAML Transition comment posted.
+   - Result: Lifecycle set to `Submitted` with Maturity and `design` preserved and one fenced YAML Transition comment posted; a caller that is not the holder is refused with `not_holder`.
 
 ## transition advance
 
@@ -123,7 +123,7 @@ The `design` command group uses the assets shipped under this skill directory:
    python3 "${CLAUDE_SKILL_DIR}/../../scripts/transitions.py" advance --repo <repo-root> --ref <change-ref> --to <maturity> --harness <harness> --session <session-id> [--audit-run <run-token>] --scratch-dir <scratch>
    ```
 
-   - Result: Maturity raised while Lifecycle and `design` remain unchanged, refusing `Framed` without Priority/Primary Value/Investment, `Applicable` on a Parent, or `Sliced` to `Applicable` without a sealed `audit_run`.
+   - Result: Maturity raised while Lifecycle and `design` remain unchanged, refusing `Framed` without Priority/Primary Value/Investment, `Applicable` on a Parent (Children read through one Parent-scoped query, refusing a partial read with `partial_read`), or `Sliced` to `Applicable` without an `audit_run` that `spx verification run list --change <change-ref>` lists sealed, `approved` and with 0 findings (`audit_not_approved`).
 
 ## transition lower
 
@@ -135,11 +135,11 @@ The `design` command group uses the assets shipped under this skill directory:
    python3 "${CLAUDE_SKILL_DIR}/../../scripts/transitions.py" lower --repo <repo-root> --ref <change-ref> --to <maturity> --reason-file <scratch>/reason.txt --harness <harness> --session <session-id> --scratch-dir <scratch>
    ```
 
-   - Result: Maturity lowered while Lifecycle and `design` remain unchanged and one fenced YAML Transition comment posted carrying `reason`.
+   - Result: Maturity lowered while Lifecycle, holder and `design` remain unchanged and one fenced YAML Transition comment posted carrying `reason`; where the lowering does not keep the Claim, release the Change with a Handoff next.
 
 ## transition applied
 
-1. **Load Application Context and confirm close evidence.** Invoke `/product-graph context role applier apply` and confirm either `--changeset <merge-ref>` (for a Changeset Leaf) or `--audit-run <run-token> --default-branch-head <sha> --audited-revision <rev>` with no `--changeset` (for a `none`-Declarations Leaf).
+1. **Load Application Context and confirm close evidence.** Invoke `/product-graph context role applier apply` and confirm either `--changeset <merge-ref>` naming exactly one 40-hex merge commit that stands on the head of `origin`'s default branch (for a Changeset Leaf) or `--audit-run <run-token> --default-branch-head <sha> --audited-revision <rev>` with no `--changeset` (for a `none`-Declarations Leaf).
    - Result: close evidence verified against the Change's type.
 2. **Close the Change Applied.** Run:
 

@@ -1,6 +1,6 @@
 {
   "name": "change-graph",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "description": "Change record form checks, Change Transitions, and Design Document pages and bundles",
   "author": {
     "name": "Outcome Engineering"

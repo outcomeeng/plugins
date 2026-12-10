@@ -412,14 +412,116 @@ def parse_and_validate_transition_comment(comment_text: str) -> dict[str, Any]:
     return parsed
 
 
+_MERGE_COMMIT_RE: Final = re.compile(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])")
+
+
 def _children_of(store: ChangeStore, ref: str) -> list[dict[str, Any]]:
-    listed = store.list_records()
-    records = listed.get("records", [])
-    return [
-        dict(item)
-        for item in records
-        if isinstance(item, Mapping) and item.get("parent") == ref
-    ]
+    """The Children of a Change, from the Parent-scoped store query, refusing a partial answer."""
+    listed = store.list_children(ref)
+    if listed.get("partial"):
+        raise TransitionOperationError(
+            "partial_read",
+            f"the Children of {ref} were read only in part; refusing the move",
+            detail={"ref": ref},
+        )
+    return [dict(item) for item in listed.get("children", []) if isinstance(item, Mapping)]
+
+
+def _is_holder(
+    holder: Mapping[str, Any] | None,
+    *,
+    position: str | None,
+    session: str,
+) -> bool:
+    """A caller holds the Change when it names the holder's Position, or runs in its session when the holder names none."""
+    if not holder:
+        return False
+    held_position = holder.get("position")
+    if isinstance(held_position, str) and held_position.strip():
+        return position is not None and position.strip() == held_position.strip()
+    held_session = holder.get("session")
+    return isinstance(held_session, str) and held_session.strip() == session.strip()
+
+
+def _require_approved_audit(
+    ref: str,
+    audit_run: str,
+    *,
+    runner: CommandRunner,
+    repo: Path | None,
+) -> None:
+    """Refuse unless `spx verification run list` lists the run sealed, approved, with 0 findings."""
+    proc = runner(
+        ["spx", "verification", "run", "list", "--change", ref],
+        cwd=repo,
+        check=False,
+    )
+    listed: Any = None
+    if proc.returncode == 0:
+        try:
+            listed = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            listed = None
+    runs = (
+        ((listed.get("runs") or {}).get("audit") or [])
+        if isinstance(listed, Mapping)
+        else []
+    )
+    for run in runs:
+        if not isinstance(run, Mapping) or run.get("runToken") != audit_run:
+            continue
+        if (
+            run.get("sealed") is True
+            and run.get("terminalStatus") == "approved"
+            and run.get("findingCount") == 0
+        ):
+            return
+        break
+    raise TransitionOperationError(
+        "audit_not_approved",
+        f"audit run {audit_run!r} is not listed for {ref} as sealed, approved and with 0 findings",
+        detail={"ref": ref, "audit_run": audit_run},
+    )
+
+
+def _require_merge_on_default_branch(
+    ref: str,
+    changeset: str,
+    *,
+    runner: CommandRunner,
+    repo: Path | None,
+) -> None:
+    """Refuse unless the changeset names one merge commit that the default branch's head holds."""
+    shas = sorted(set(_MERGE_COMMIT_RE.findall(changeset)))
+    if len(shas) != 1:
+        raise TransitionOperationError(
+            "missing_changeset",
+            "Changeset Leaf requires changeset naming exactly one 40-hex merge commit",
+            detail={"ref": ref, "commits_named": len(shas)},
+        )
+    merge_commit = shas[0]
+    runner(["git", "fetch", "--quiet", "origin"], cwd=repo, check=False)
+    default_head = runner(
+        ["git", "rev-parse", "--abbrev-ref", "origin/HEAD"], cwd=repo, check=False
+    )
+    default_ref = default_head.stdout.strip() if default_head.returncode == 0 else ""
+    if not default_ref:
+        raise TransitionOperationError(
+            "merge_not_on_default_branch",
+            "the head of origin's default branch cannot be resolved",
+            detail={"ref": ref, "merge_commit": merge_commit},
+        )
+    ancestor = runner(
+        ["git", "merge-base", "--is-ancestor", merge_commit, default_ref],
+        cwd=repo,
+        check=False,
+    )
+    if ancestor.returncode != 0:
+        raise TransitionOperationError(
+            "merge_not_on_default_branch",
+            f"merge commit {merge_commit} is not an ancestor of {default_ref}",
+            detail={"ref": ref, "merge_commit": merge_commit, "default": default_ref},
+        )
 
 
 def apply_transition(
@@ -440,6 +542,8 @@ def apply_transition(
     default_branch_head: str | None = None,
     audited_revision: str | None = None,
     extra_keys: Mapping[str, Any] | None = None,
+    runner: CommandRunner = default_runner,
+    repo: Path | None = None,
 ) -> dict[str, Any]:
     """Execute one of the seven Change Transitions strictly through ChangeStore operations."""
     if transition not in TRANSITION_KINDS:
@@ -472,6 +576,28 @@ def apply_transition(
     effective_changeset: str | None = None
     effective_audit_run: str | None = None
 
+    holder = record.get("holder")
+    caller_holds = _is_holder(holder, position=position, session=session)
+
+    if transition == "claim":
+        if cur_lifecycle != "Available":
+            raise TransitionOperationError(
+                "not_available",
+                f"claim runs only on an Available Change; {ref} is {cur_lifecycle}",
+                detail={"ref": ref, "lifecycle": cur_lifecycle},
+            )
+        if holder and not caller_holds:
+            raise TransitionOperationError(
+                "held_change",
+                f"{ref} is held by another holder",
+                detail={"ref": ref, "holder": dict(holder)},
+            )
+    elif transition in ("release", "submit") and not caller_holds:
+        raise TransitionOperationError(
+            "not_holder",
+            f"only the holder of {ref} runs {transition!r}",
+            detail={"ref": ref, "transition": transition},
+        )
     if transition == "claim":
         pass
     elif transition == "release":
@@ -529,6 +655,9 @@ def apply_transition(
                 )
             validate_no_operator_words(audit_run, field_name="audit_run")
             effective_audit_run = audit_run.strip()
+            _require_approved_audit(
+                ref, effective_audit_run, runner=runner, repo=repo
+            )
         effective_maturity = target_maturity
     elif transition == "lower":
         if target_maturity not in MATURITIES:
@@ -611,6 +740,9 @@ def apply_transition(
                 )
             validate_no_operator_words(changeset, field_name="changeset")
             effective_changeset = changeset.strip()
+            _require_merge_on_default_branch(
+                ref, effective_changeset, runner=runner, repo=repo
+            )
     elif transition == "abandoned":
         pass
 
@@ -826,6 +958,8 @@ def main(
                 audit_run=getattr(args, "audit_run", None),
                 default_branch_head=getattr(args, "default_branch_head", None),
                 audited_revision=getattr(args, "audited_revision", None),
+                runner=runner,
+                repo=args.repo,
             )
     except Exception as exc:  # noqa: BLE001
         to_dict_fn = getattr(exc, "to_dict", None)
