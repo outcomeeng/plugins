@@ -42,7 +42,22 @@ STORE_CONFIG_REL: Final = Path("spx") / "local" / "changes.md"
 DEFAULT_BODY_SIZE_LIMIT: Final = 65_536
 
 MATURITIES: Final[tuple[str, ...]] = ("Proposed", "Framed", "Sliced", "Applicable")
-LIFECYCLES: Final[tuple[str, ...]] = ("Available", "Submitted", "Applied", "Abandoned")
+LIFECYCLES: Final[tuple[str, ...]] = (
+    "Available",
+    "Submitted",
+    "Refining",
+    "Applying",
+    "Verifying",
+    "Applied",
+    "Abandoned",
+)
+OPEN_LIFECYCLES: Final[tuple[str, ...]] = (
+    "Available",
+    "Submitted",
+    "Refining",
+    "Applying",
+    "Verifying",
+)
 PRIORITIES: Final[tuple[str, ...]] = ("Critical", "Urgent", "Normal", "Deferred")
 PRIMARY_VALUES: Final[tuple[str, ...]] = (
     "Offering",
@@ -237,6 +252,7 @@ class ChangeStore(Protocol):
         audit_run: str | None = None,
         reviewed: str | None = None,
         audited: str | None = None,
+        lifecycle: str | None = None,
     ) -> dict[str, Any]: ...
 
     def write_handoff(
@@ -688,6 +704,7 @@ class RecordingChangeStore:
         audit_run: str | None = None,
         reviewed: str | None = None,
         audited: str | None = None,
+        lifecycle: str | None = None,
     ) -> dict[str, Any]:
         if ref not in self._records:
             raise ChangeStoreError(
@@ -705,6 +722,11 @@ class RecordingChangeStore:
                 "invalid_state",
                 f"unsupported maturity: {maturity!r}",
             )
+        if lifecycle is not None and lifecycle not in LIFECYCLES:
+            raise ChangeStoreError(
+                "invalid_state",
+                f"unsupported lifecycle: {lifecycle!r}",
+            )
         for commit_key, commit_val in (("reviewed", reviewed), ("audited", audited)):
             if commit_val is not None and not COMMIT_SHA_RE.fullmatch(commit_val):
                 raise ChangeStoreError(
@@ -720,20 +742,26 @@ class RecordingChangeStore:
                 "session": session,
                 "worktree": worktree,
             }
+            if lifecycle is not None:
+                updated["lifecycle"] = lifecycle
         elif transition == "release":
             updated["holder"] = None
-            if updated["lifecycle"] == "Submitted":
+            if lifecycle is not None:
+                updated["lifecycle"] = lifecycle
+            elif updated["lifecycle"] in ("Submitted", "Refining", "Applying"):
                 updated["lifecycle"] = "Available"
         elif transition == "submit":
-            updated["lifecycle"] = "Submitted"
+            updated["lifecycle"] = lifecycle if lifecycle is not None else "Submitted"
         elif transition in ("advance", "lower"):
             updated["maturity"] = maturity
+            if lifecycle is not None:
+                updated["lifecycle"] = lifecycle
         elif transition == "applied":
             updated["holder"] = None
-            updated["lifecycle"] = "Applied"
+            updated["lifecycle"] = lifecycle if lifecycle is not None else "Applied"
         elif transition == "abandoned":
             updated["holder"] = None
-            updated["lifecycle"] = "Abandoned"
+            updated["lifecycle"] = lifecycle if lifecycle is not None else "Abandoned"
 
         next_rev_num = self._revisions[ref] + 1
         self._revisions[ref] = next_rev_num
@@ -776,6 +804,7 @@ class RecordingChangeStore:
             "audit_run": audit_run,
             "reviewed": reviewed,
             "audited": audited,
+            "lifecycle": lifecycle,
         }
         output_payload = {
             "record": copy.deepcopy(updated),

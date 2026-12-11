@@ -3,7 +3,7 @@ name: change-graph
 description: >-
   Manages Change records, Change Transitions, and Design Document pages and Committed bundles
   (`record`, `transition`, `design`). Use when form-checking, recording, or publishing a Change
-  Draft, executing `claim`, `release`, `submit`, `decide`, `advance`, `lower`, `applied`, or
+  Draft, executing `claim`, `release`, `submit`, `decide`, `advance`, `lower`, `lifecycle`, `applied`, or
   `abandoned` transitions in the Change Store, or rendering, updating, pinning, and committing
   a Design Document.
 ---
@@ -14,23 +14,24 @@ Load the active Role's rules and Context from `/product-graph context` using the
 
 ## Commands
 
-| Command                              | Verb                   | Result                                                                                                                              |
-| ------------------------------------ | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `/change-graph record check`         | `record check`         | Checks a Frame-form Change Draft (`Statement of Intent` + `Frame`, no file diffs or bindings) and returns findings                  |
-| `/change-graph record create`        | `record create`        | Records a new `Proposed`/`Submitted` Frame-form Change through the declared Change Store                                            |
-| `/change-graph record publish`       | `record publish`       | Publishes a Frame-form body or metadata revision with stale-revision and base-guard checks                                          |
-| `/change-graph transition claim`     | `transition claim`     | Claims a Change and posts its one-block YAML Transition comment                                                                     |
-| `/change-graph transition release`   | `transition release`   | Releases a Change with a Handoff and returns a `Submitted` Change to `Available`                                                    |
-| `/change-graph transition submit`    | `transition submit`    | Submits a Change for its Priority decision and posts its Transition comment                                                         |
-| `/change-graph transition advance`   | `transition advance`   | Raises Maturity, binding `--reviewed` (`refs/changes/<N>/reviewed/<k>`) on `Sliced` and `--audited` (`audited/<k>`) on `Applicable` |
-| `/change-graph transition lower`     | `transition lower`     | Lowers Maturity with a required `reason`, preserving `change/<N>` under `refs/changes/<N>/kept/<k>` on lower to `Proposed`          |
-| `/change-graph transition applied`   | `transition applied`   | Closes a Changeset Leaf with `changeset` or a `none` Leaf with `audit_run` and no `changeset`                                       |
-| `/change-graph transition abandoned` | `transition abandoned` | Closes a Change `Abandoned`, preserves `change/<N>` under `refs/changes/<N>/kept/<k>`, clears holder, and posts comment             |
-| `/change-graph transition decide`    | `transition decide`    | Sets `priority`, `primary_value`, `investment`, and `Available` on a `Submitted` Change without a Transition comment                |
-| `/change-graph design make`          | `design make`          | Renders the Design Document template with inlined tokens, publishes the live page, posts asks, and pins v1                          |
-| `/change-graph design change`        | `design change`        | Updates live `meta`, `sections`, and `issues` collections and resolves reviewer comments or asks                                    |
-| `/change-graph design pin`           | `design pin`           | Exports live collections to `<scratch>/data.json` and publishes a pinned page version                                               |
-| `/change-graph design commit`        | `design commit`        | Renders `design.md`, `index.md`, `log.md`, and offline `design.html` into `<node>/design/<slug>/`                                   |
+| Command                              | Verb                   | Result                                                                                                                                   |
+| ------------------------------------ | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `/change-graph record check`         | `record check`         | Checks a Frame-form Change Draft (`Statement of Intent` + `Frame`, no file diffs or bindings) and returns findings                       |
+| `/change-graph record create`        | `record create`        | Records a new `Proposed`/`Submitted` Frame-form Change through the declared Change Store                                                 |
+| `/change-graph record publish`       | `record publish`       | Publishes a Frame-form body or metadata revision with stale-revision and base-guard checks                                               |
+| `/change-graph transition claim`     | `transition claim`     | Claims a Change (`Available` -> `Refining` below `Applicable`, `Applying` at `Applicable`, keeps `Verifying`) and posts comment          |
+| `/change-graph transition release`   | `transition release`   | Releases a Change with a Handoff, returning `Refining`, `Applying`, and `Submitted` to `Available` while keeping `Verifying`             |
+| `/change-graph transition submit`    | `transition submit`    | Submits a Change for its Priority decision and posts its Transition comment                                                              |
+| `/change-graph transition advance`   | `transition advance`   | Raises Maturity (moving held `Refining` -> `Applying` at `Applicable`), binding `--reviewed` on `Sliced` and `--audited` on `Applicable` |
+| `/change-graph transition lower`     | `transition lower`     | Lowers Maturity with `reason`, moving `Applying`/`Verifying` -> `Refining` and preserving `change/<N>` under `kept/<k>` on `Proposed`    |
+| `/change-graph transition applied`   | `transition applied`   | Closes a Changeset Leaf with `changeset` or a `none` Leaf with `audit_run` and no `changeset`                                            |
+| `/change-graph transition abandoned` | `transition abandoned` | Closes a Change `Abandoned`, preserves `change/<N>` under `refs/changes/<N>/kept/<k>`, clears holder, and posts comment                  |
+| `/change-graph transition decide`    | `transition decide`    | Sets `priority`, `primary_value`, `investment`, and `Available` (unheld) or `Refining`/`Applying` (held) with no Transition comment      |
+| `/change-graph transition lifecycle` | `transition lifecycle` | Moves an `Applicable` Change between `Applying` and `Verifying` without a Transition comment (`invalid_lifecycle_state` otherwise)       |
+| `/change-graph design make`          | `design make`          | Renders the Design Document template with inlined tokens, publishes the live page, posts asks, and pins v1                               |
+| `/change-graph design change`        | `design change`        | Updates live `meta`, `sections`, and `issues` collections and resolves reviewer comments or asks                                         |
+| `/change-graph design pin`           | `design pin`           | Exports live collections to `<scratch>/data.json` and publishes a pinned page version                                                    |
+| `/change-graph design commit`        | `design commit`        | Renders `design.md`, `index.md`, `log.md`, and offline `design.html` into `<node>/design/<slug>/`                                        |
 
 ## Bundled Design Document assets
 
@@ -87,7 +88,7 @@ The `design` command group uses the assets shipped under this skill directory:
    python3 "${CLAUDE_SKILL_DIR}/../../scripts/transitions.py" claim --repo <repo-root> --ref <change-ref> --harness <harness> --session <session-id> --position <position> --machine <machine> --worktree <worktree> --scratch-dir <scratch>
    ```
 
-   - Result: holder set on the Change, one fenced YAML Transition comment posted, and `design` plus all metadata keys preserved; a claim of a Change another holder holds is refused with `held_change`, and of a Change that is not `Available` with `not_available`.
+   - Result: holder set on the Change, Lifecycle moved from `Available` to `Refining` below `Applicable` or `Applying` at `Applicable` while keeping `Verifying` (and keeping the current execution Lifecycle on a same-holder re-claim), one fenced YAML Transition comment posted, and `design` plus all metadata keys preserved; a claim of a Change another holder holds is refused with `held_change`, and of a `Submitted` Change with `not_available`.
 
 ## transition release
 
@@ -99,7 +100,7 @@ The `design` command group uses the assets shipped under this skill directory:
    python3 "${CLAUDE_SKILL_DIR}/../../scripts/transitions.py" release --repo <repo-root> --ref <change-ref> --harness <harness> --session <session-id> --position <position> --handoff-file <scratch>/handoff.json --scratch-dir <scratch>
    ```
 
-   - Result: holder cleared, `Submitted` Change returned to `Available`, one fenced YAML Transition comment posted carrying `handoff`, and `design` preserved; a caller that is not the holder (another Position, or another session where the holder names no Position) is refused with `not_holder`.
+   - Result: holder cleared, `Refining`, `Applying`, and `Submitted` Changes returned to `Available` while `Verifying` stays `Verifying`, one fenced YAML Transition comment posted carrying `handoff`, and `design` preserved; a caller that is not the holder (another Position, or another session where the holder names no Position) is refused with `not_holder`.
 
 ## transition submit
 
@@ -123,7 +124,7 @@ The `design` command group uses the assets shipped under this skill directory:
    python3 "${CLAUDE_SKILL_DIR}/../../scripts/transitions.py" advance --repo <repo-root> --ref <change-ref> --to <maturity> --harness <harness> --session <session-id> [--reviewed <sha>] [--audited <sha> --audit-run <run-token>] --scratch-dir <scratch>
    ```
 
-   - Result: Maturity raised while Lifecycle and `design` remain unchanged: advancing a Leaf to `Sliced` verifies `--reviewed <sha>` against `change/<N>` on `origin` and pushes immutable `refs/changes/<N>/reviewed/<k>`; advancing a Leaf to `Applicable` verifies `--audit-run <run-token>` (`approved`, 0 findings via `spx verification run list --change <change-ref>`) and `--audited <sha>` against `change/<N>` on `origin` and pushes immutable `refs/changes/<N>/audited/<k>`; refuses `Framed` without Priority/Primary Value/Investment or `Applicable` on a Parent.
+   - Result: Maturity raised while `design` remains unchanged: advancing a held `Refining` Leaf to `Applicable` moves Lifecycle to `Applying` while an unheld `Available` Leaf stays `Available` (and advances below `Applicable` keep `Refining`); advancing a Leaf to `Sliced` verifies `--reviewed <sha>` against `change/<N>` on `origin` and pushes immutable `refs/changes/<N>/reviewed/<k>`; advancing a Leaf to `Applicable` verifies `--audit-run <run-token>` (`approved`, 0 findings via `spx verification run list --change <change-ref>`) and `--audited <sha>` against `change/<N>` on `origin` and pushes immutable `refs/changes/<N>/audited/<k>`; refuses `Framed` without Priority/Primary Value/Investment or `Applicable` on a Parent.
 
 ## transition lower
 
@@ -135,7 +136,7 @@ The `design` command group uses the assets shipped under this skill directory:
    python3 "${CLAUDE_SKILL_DIR}/../../scripts/transitions.py" lower --repo <repo-root> --ref <change-ref> --to <maturity> --reason-file <scratch>/reason.txt --harness <harness> --session <session-id> --scratch-dir <scratch>
    ```
 
-   - Result: Maturity lowered while Lifecycle, holder and `design` remain unchanged and one fenced YAML Transition comment posted carrying `reason`; lowering to `Proposed` preserves `change/<N>` under immutable `refs/changes/<N>/kept/<k>` on `origin` (when `change/<N>` exists) and clears current reviewed/audited bindings. Where the lowering does not keep the Claim, release the Change with a Handoff next.
+   - Result: Maturity lowered while holder and `design` remain unchanged, moving `Applying` or `Verifying` back to `Refining` (while `Refining`, `Available`, and `Submitted` remain unchanged) and posting one fenced YAML Transition comment carrying `reason`; lowering to `Proposed` preserves `change/<N>` under immutable `refs/changes/<N>/kept/<k>` on `origin` (when `change/<N>` exists) and clears current reviewed/audited bindings. Where the lowering does not keep the Claim, release the Change with a Handoff next.
 
 ## transition applied
 
@@ -171,7 +172,19 @@ The `design` command group uses the assets shipped under this skill directory:
    python3 "${CLAUDE_SKILL_DIR}/../../scripts/transitions.py" decide --repo <repo-root> --ref <change-ref> --priority <priority> --primary-value <value> --investment <investment> --scratch-dir <scratch>
    ```
 
-   - Result: `priority`, `primary_value`, `investment`, and Lifecycle `Available` set on a `Submitted` Change without posting a Transition comment while keeping `base` and `design` unchanged (refusing on any non-`Submitted` Change).
+   - Result: `priority`, `primary_value`, `investment`, and Lifecycle set on a `Submitted` Change without posting a Transition comment while keeping `base`, `design`, and holder unchanged — writing `Available` when unheld, `Refining` when held below `Applicable`, and `Applying` when held at `Applicable` (refusing on any non-`Submitted` Change with `not_submitted`).
+
+## transition lifecycle
+
+1. **Load Application Context.** Invoke `/product-graph context role applier apply`.
+   - Result: Application Role rules and Context loaded from `/product-graph context`.
+2. **Move the execution Lifecycle without a Transition comment.** Run:
+
+   ```bash
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/transitions.py" lifecycle --repo <repo-root> --ref <change-ref> --to <Verifying|Applying> --scratch-dir <scratch>
+   ```
+
+   - Result: moves an `Applicable` Change from `Applying` to `Verifying` or from `Verifying` back to `Applying` with 0 Transition comments while keeping `base`, `design`, and holder unchanged; refuses any non-`Applicable` Maturity or invalid source/target Lifecycle with `invalid_lifecycle_state` and 0 store writes.
 
 ## design make
 

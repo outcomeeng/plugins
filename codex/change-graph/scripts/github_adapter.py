@@ -76,8 +76,7 @@ EDITS_PAGE_LIMIT: Final = 100
 COMMENTS_PAGE_SIZE: Final = 100
 
 # The options change-graph writes into each single-select field. A field may hold
-# further options, such as the execution statuses of Lifecycle; only a missing
-# written option fails the check.
+# further options; only a missing written option fails the check.
 EXPECTED_FIELD_OPTIONS: Final[dict[str, frozenset[str]]] = {
     "Priority": frozenset(PRIORITIES),
     "Maturity": frozenset(MATURITIES),
@@ -1360,6 +1359,7 @@ class GitHubChangeStore:
         audit_run: str | None = None,
         reviewed: str | None = None,
         audited: str | None = None,
+        lifecycle: str | None = None,
     ) -> dict[str, Any]:
         _, _, issue_number = _parse_change_ref(ref, self.repository)
         if transition not in TRANSITION_KINDS:
@@ -1371,6 +1371,11 @@ class GitHubChangeStore:
             raise ChangeStoreError(
                 "invalid_state",
                 f"unsupported maturity: {maturity!r}",
+            )
+        if lifecycle is not None and lifecycle not in LIFECYCLES:
+            raise ChangeStoreError(
+                "invalid_state",
+                f"unsupported lifecycle: {lifecycle!r}",
             )
 
         def _do(scratch_dir: Path) -> dict[str, Any]:
@@ -1423,14 +1428,28 @@ class GitHubChangeStore:
             field_patch: dict[str, Any] = {}
             if transition in ("advance", "lower"):
                 field_patch["maturity"] = maturity
+                if lifecycle is not None:
+                    field_patch["lifecycle"] = lifecycle
+            elif transition == "claim":
+                if lifecycle is not None:
+                    field_patch["lifecycle"] = lifecycle
             elif transition == "submit":
-                field_patch["lifecycle"] = "Submitted"
-            elif transition == "release" and current_lifecycle == "Submitted":
-                field_patch["lifecycle"] = "Available"
+                field_patch["lifecycle"] = (
+                    lifecycle if lifecycle is not None else "Submitted"
+                )
+            elif transition == "release":
+                if lifecycle is not None:
+                    field_patch["lifecycle"] = lifecycle
+                elif current_lifecycle in ("Submitted", "Refining", "Applying"):
+                    field_patch["lifecycle"] = "Available"
             elif transition == "applied":
-                field_patch["lifecycle"] = "Applied"
+                field_patch["lifecycle"] = (
+                    lifecycle if lifecycle is not None else "Applied"
+                )
             elif transition == "abandoned":
-                field_patch["lifecycle"] = "Abandoned"
+                field_patch["lifecycle"] = (
+                    lifecycle if lifecycle is not None else "Abandoned"
+                )
             field_inputs = self._build_field_mutation_inputs(field_patch, org_fields)
 
             if transition == "claim":
@@ -1447,6 +1466,12 @@ class GitHubChangeStore:
                     ],
                     f"adding assignee on {ref}",
                 )
+                if field_inputs:
+                    self._graphql(
+                        _MUTATION_SET_FIELDS,
+                        {"i": issue_id, "fields": field_inputs},
+                        scratch_dir=scratch_dir,
+                    )
                 comment_proc = self._exec_checked(
                     [
                         "gh",

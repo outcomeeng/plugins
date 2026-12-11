@@ -1,4 +1,4 @@
-"""Change Transitions, one-block YAML Transition comments, and non-Transition decide writes."""
+"""Change Transitions, one-block YAML Transition comments, non-Transition decide writes, and execution-lifecycle moves."""
 
 from __future__ import annotations
 
@@ -474,7 +474,9 @@ def _children_of(store: ChangeStore, ref: str) -> list[dict[str, Any]]:
             f"the Children of {ref} were read only in part; refusing the move",
             detail={"ref": ref},
         )
-    return [dict(item) for item in listed.get("children", []) if isinstance(item, Mapping)]
+    return [
+        dict(item) for item in listed.get("children", []) if isinstance(item, Mapping)
+    ]
 
 
 def _is_holder(
@@ -657,8 +659,7 @@ def _next_binding_index(
         suffix = ref_name[len(prefix) :]
         if suffix.isdigit():
             val = int(suffix)
-            if val > highest:
-                highest = val
+            highest = max(highest, val)
     return highest + 1
 
 
@@ -722,7 +723,9 @@ def read_bindings(
     loaded = store.read_record(ref, include_history=False, include_transitions=True)
     record: dict[str, Any] = dict(loaded["record"])
     transitions: list[dict[str, Any]] = [
-        dict(item) for item in loaded.get("transitions", []) if isinstance(item, Mapping)
+        dict(item)
+        for item in loaded.get("transitions", [])
+        if isinstance(item, Mapping)
     ]
     num = _change_number(ref)
     origin_refs = _list_origin_change_refs(num, runner=runner, repo=repo)
@@ -746,7 +749,11 @@ def read_bindings(
                 raise TransitionOperationError(
                     "binding_missing",
                     f"{binding_ref} is missing on origin",
-                    detail={"ref": ref, "binding_ref": binding_ref, "expected": expected},
+                    detail={
+                        "ref": ref,
+                        "binding_ref": binding_ref,
+                        "expected": expected,
+                    },
                 )
             if actual != expected:
                 raise TransitionOperationError(
@@ -770,7 +777,11 @@ def read_bindings(
                 raise TransitionOperationError(
                     "binding_missing",
                     f"{binding_ref} is missing on origin",
-                    detail={"ref": ref, "binding_ref": binding_ref, "expected": expected},
+                    detail={
+                        "ref": ref,
+                        "binding_ref": binding_ref,
+                        "expected": expected,
+                    },
                 )
             if actual != expected:
                 raise TransitionOperationError(
@@ -793,7 +804,11 @@ def read_bindings(
             raise TransitionOperationError(
                 "binding_missing",
                 f"{branch_short} is missing on origin",
-                detail={"ref": ref, "binding_ref": branch_short, "expected": current_audited},
+                detail={
+                    "ref": ref,
+                    "binding_ref": branch_short,
+                    "expected": current_audited,
+                },
             )
         if branch_sha != current_audited:
             raise TransitionOperationError(
@@ -812,6 +827,14 @@ def read_bindings(
         "reviewed": current_reviewed,
         "audited": current_audited,
     }
+
+
+def _is_maturity_lifecycle_valid(maturity: str, lifecycle: str) -> bool:
+    if lifecycle == "Refining":
+        return maturity != "Applicable"
+    if lifecycle in ("Applying", "Verifying"):
+        return maturity == "Applicable"
+    return lifecycle in LIFECYCLES
 
 
 def apply_transition(
@@ -863,6 +886,7 @@ def apply_transition(
         )
 
     effective_maturity = cur_maturity
+    effective_lifecycle: str | None = None
     effective_reason: str | None = None
     effective_handoff: dict[str, Any] | None = None
     effective_changeset: str | None = None
@@ -874,10 +898,10 @@ def apply_transition(
     caller_holds = _is_holder(holder, position=position, session=session)
 
     if transition == "claim":
-        if cur_lifecycle != "Available":
+        if cur_lifecycle == "Submitted":
             raise TransitionOperationError(
                 "not_available",
-                f"claim runs only on an Available Change; {ref} is {cur_lifecycle}",
+                f"claim cannot run on a Submitted Change; {ref} is {cur_lifecycle}",
                 detail={"ref": ref, "lifecycle": cur_lifecycle},
             )
         if holder and not caller_holds:
@@ -885,6 +909,30 @@ def apply_transition(
                 "held_change",
                 f"{ref} is held by another holder",
                 detail={"ref": ref, "holder": dict(holder)},
+            )
+        if not _is_maturity_lifecycle_valid(cur_maturity, cur_lifecycle):
+            raise TransitionOperationError(
+                "invalid_lifecycle_state",
+                f"{ref} holds incompatible Maturity {cur_maturity!r} and Lifecycle {cur_lifecycle!r}",
+                detail={
+                    "ref": ref,
+                    "maturity": cur_maturity,
+                    "lifecycle": cur_lifecycle,
+                },
+            )
+        if cur_lifecycle == "Available":
+            effective_lifecycle = (
+                "Applying" if cur_maturity == "Applicable" else "Refining"
+            )
+        elif cur_lifecycle == "Verifying":
+            effective_lifecycle = "Verifying"
+        elif holder and caller_holds:
+            effective_lifecycle = cur_lifecycle
+        else:
+            raise TransitionOperationError(
+                "not_available",
+                f"claim runs only on an Available or Verifying Change; {ref} is {cur_lifecycle}",
+                detail={"ref": ref, "lifecycle": cur_lifecycle},
             )
     elif transition in ("release", "submit") and not caller_holds:
         raise TransitionOperationError(
@@ -901,9 +949,32 @@ def apply_transition(
                 "release Transition requires a handoff payload",
             )
         effective_handoff = validate_handoff(handoff)
+        if not _is_maturity_lifecycle_valid(cur_maturity, cur_lifecycle):
+            raise TransitionOperationError(
+                "invalid_lifecycle_state",
+                f"{ref} holds incompatible Maturity {cur_maturity!r} and Lifecycle {cur_lifecycle!r}",
+                detail={
+                    "ref": ref,
+                    "maturity": cur_maturity,
+                    "lifecycle": cur_lifecycle,
+                },
+            )
+        effective_lifecycle = (
+            "Verifying" if cur_lifecycle == "Verifying" else "Available"
+        )
     elif transition == "submit":
-        pass
+        effective_lifecycle = "Submitted"
     elif transition == "advance":
+        if not _is_maturity_lifecycle_valid(cur_maturity, cur_lifecycle):
+            raise TransitionOperationError(
+                "invalid_lifecycle_state",
+                f"{ref} holds incompatible Maturity {cur_maturity!r} and Lifecycle {cur_lifecycle!r}",
+                detail={
+                    "ref": ref,
+                    "maturity": cur_maturity,
+                    "lifecycle": cur_lifecycle,
+                },
+            )
         if target_maturity not in MATURITIES:
             raise TransitionOperationError(
                 "invalid_transition",
@@ -915,6 +986,16 @@ def apply_transition(
             raise TransitionOperationError(
                 "invalid_transition",
                 f"advance requires target_maturity higher than {cur_maturity!r}, got {target_maturity!r}",
+            )
+        if cur_lifecycle in ("Refining", "Applying") and not holder:
+            raise TransitionOperationError(
+                "invalid_lifecycle_state",
+                f"unheld {cur_lifecycle} Change {ref} cannot advance",
+                detail={
+                    "ref": ref,
+                    "maturity": cur_maturity,
+                    "lifecycle": cur_lifecycle,
+                },
             )
         children = _children_of(store, ref)
         is_parent = len(children) > 0
@@ -1008,9 +1089,7 @@ def apply_transition(
                 )
             validate_no_operator_words(audit_run, field_name="audit_run")
             effective_audit_run = audit_run.strip()
-            _require_approved_audit(
-                ref, effective_audit_run, runner=runner, repo=repo
-            )
+            _require_approved_audit(ref, effective_audit_run, runner=runner, repo=repo)
             if not audited or not audited.strip():
                 raise TransitionOperationError(
                     "missing_audited",
@@ -1047,7 +1126,21 @@ def apply_transition(
                 repo=repo,
             )
         effective_maturity = target_maturity
+        if target_maturity == "Applicable" and cur_lifecycle == "Refining":
+            effective_lifecycle = "Applying"
+        else:
+            effective_lifecycle = cur_lifecycle
     elif transition == "lower":
+        if not _is_maturity_lifecycle_valid(cur_maturity, cur_lifecycle):
+            raise TransitionOperationError(
+                "invalid_lifecycle_state",
+                f"{ref} holds incompatible Maturity {cur_maturity!r} and Lifecycle {cur_lifecycle!r}",
+                detail={
+                    "ref": ref,
+                    "maturity": cur_maturity,
+                    "lifecycle": cur_lifecycle,
+                },
+            )
         if target_maturity not in MATURITIES:
             raise TransitionOperationError(
                 "invalid_transition",
@@ -1081,6 +1174,12 @@ def apply_transition(
                     repo=repo,
                 )
         effective_maturity = target_maturity
+        if cur_lifecycle in ("Applying", "Verifying"):
+            effective_lifecycle = "Refining" if holder else "Available"
+        elif cur_lifecycle == "Refining" and not holder:
+            effective_lifecycle = "Available"
+        else:
+            effective_lifecycle = cur_lifecycle
         effective_reason = reason.strip()
     elif transition == "applied":
         children = _children_of(store, ref)
@@ -1145,6 +1244,7 @@ def apply_transition(
             _require_merge_on_default_branch(
                 ref, effective_changeset, runner=runner, repo=repo
             )
+        effective_lifecycle = "Applied"
     elif transition == "abandoned":
         num = _change_number(ref)
         origin_refs = _list_origin_change_refs(num, runner=runner, repo=repo)
@@ -1159,6 +1259,7 @@ def apply_transition(
                 runner=runner,
                 repo=repo,
             )
+        effective_lifecycle = "Abandoned"
 
     comment_yaml = render_transition_comment(
         transition,
@@ -1192,6 +1293,7 @@ def apply_transition(
         audit_run=effective_audit_run,
         reviewed=effective_reviewed,
         audited=effective_audited,
+        lifecycle=effective_lifecycle,
     )
     return {
         "record": written["record"],
@@ -1232,6 +1334,7 @@ def decide_change(
 
     loaded = store.read_record(ref, include_history=False, include_transitions=False)
     record: dict[str, Any] = dict(loaded["record"])
+    cur_maturity = str(record["maturity"])
     cur_lifecycle = str(record["lifecycle"])
     if cur_lifecycle != "Submitted":
         raise TransitionOperationError(
@@ -1240,6 +1343,11 @@ def decide_change(
             detail={"ref": ref, "lifecycle": cur_lifecycle},
         )
 
+    if record.get("holder"):
+        target_lifecycle = "Applying" if cur_maturity == "Applicable" else "Refining"
+    else:
+        target_lifecycle = "Available"
+
     published = store.publish_revision(
         ref,
         str(record["revision"]),
@@ -1247,8 +1355,52 @@ def decide_change(
             "priority": priority,
             "primary_value": primary_value,
             "investment": investment,
-            "lifecycle": "Available",
+            "lifecycle": target_lifecycle,
         },
+        body=None,
+    )
+    return {"record": published["record"]}
+
+
+def set_lifecycle(
+    store: ChangeStore,
+    ref: str,
+    *,
+    target_lifecycle: str,
+    extra_keys: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Move an Applicable Change between Applying and Verifying without writing a Transition comment."""
+    _reject_forbidden_keys(extra_keys, context="lifecycle")
+    loaded = store.read_record(ref, include_history=False, include_transitions=False)
+    record: dict[str, Any] = dict(loaded["record"])
+    cur_maturity = str(record["maturity"])
+    cur_lifecycle = str(record["lifecycle"])
+
+    valid_move = (
+        cur_maturity == "Applicable"
+        and bool(record.get("holder"))
+        and (
+            (cur_lifecycle == "Applying" and target_lifecycle == "Verifying")
+            or (cur_lifecycle == "Verifying" and target_lifecycle == "Applying")
+        )
+    )
+    if not valid_move:
+        raise TransitionOperationError(
+            "invalid_lifecycle_state",
+            f"lifecycle move to {target_lifecycle!r} is refused on {ref} "
+            f"(Maturity {cur_maturity!r}, Lifecycle {cur_lifecycle!r})",
+            detail={
+                "ref": ref,
+                "maturity": cur_maturity,
+                "lifecycle": cur_lifecycle,
+                "target_lifecycle": target_lifecycle,
+            },
+        )
+
+    published = store.publish_revision(
+        ref,
+        str(record["revision"]),
+        metadata_patch={"lifecycle": target_lifecycle},
         body=None,
     )
     return {"record": published["record"]}
@@ -1327,6 +1479,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_decide.add_argument("--primary-value", required=True)
     p_decide.add_argument("--investment", required=True)
 
+    p_lifecycle = sub.add_parser("lifecycle")
+    _add_common(p_lifecycle)
+    p_lifecycle.add_argument("--to", dest="target_lifecycle", required=True)
+
     return parser
 
 
@@ -1355,6 +1511,12 @@ def main(
                 priority=args.priority,
                 primary_value=args.primary_value,
                 investment=args.investment,
+            )
+        elif cmd == "lifecycle":
+            result = set_lifecycle(
+                active_store,
+                args.ref,
+                target_lifecycle=args.target_lifecycle,
             )
         elif cmd == "bindings":
             result = read_bindings(

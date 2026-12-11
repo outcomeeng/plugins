@@ -46,6 +46,7 @@ if TYPE_CHECKING:
         INVESTMENTS,
         LIFECYCLES,
         MATURITIES,
+        OPEN_LIFECYCLES,
         PRIMARY_VALUES,
         PRIORITIES,
         ChangeStore,
@@ -66,6 +67,7 @@ else:
     INVESTMENTS = _st.INVESTMENTS
     LIFECYCLES = _st.LIFECYCLES
     MATURITIES = _st.MATURITIES
+    OPEN_LIFECYCLES = _st.OPEN_LIFECYCLES
     PRIMARY_VALUES = _st.PRIMARY_VALUES
     PRIORITIES = _st.PRIORITIES
     ChangeStore = _st.ChangeStore
@@ -79,7 +81,6 @@ NODE_BOUND: Final = 5
 PARENT_RATIONALE_MIN_WORDS: Final = 5
 DUPLICATE_JACCARD_THRESHOLD: Final = 0.50
 DUPLICATE_MIN_SHARED_TOKENS: Final = 2
-OPEN_LIFECYCLES: Final[tuple[str, ...]] = ("Available", "Submitted")
 INTENT_SECTION: Final = "Statement of Intent"
 FRAME_SECTION: Final = "Frame"
 OLD_FORM_SECTION: Final = "Declarations"
@@ -515,6 +516,27 @@ def _check_metadata(meta: Mapping[str, Any]) -> list[FormFinding]:
                 detail=f"unsupported lifecycle {lifecycle!r}",
             )
         )
+    elif (
+        isinstance(maturity, str)
+        and maturity in MATURITIES
+        and isinstance(lifecycle, str)
+    ):
+        if lifecycle == "Refining" and maturity == "Applicable":
+            findings.append(
+                FormFinding(
+                    rule="record-keys",
+                    location="front-matter.lifecycle",
+                    detail="lifecycle 'Refining' is only valid below Maturity 'Applicable'",
+                )
+            )
+        elif lifecycle in ("Applying", "Verifying") and maturity != "Applicable":
+            findings.append(
+                FormFinding(
+                    rule="record-keys",
+                    location="front-matter.lifecycle",
+                    detail=f"lifecycle {lifecycle!r} is only valid at Maturity 'Applicable'",
+                )
+            )
 
     priority = meta.get("priority")
     if priority is not None and priority not in PRIORITIES:

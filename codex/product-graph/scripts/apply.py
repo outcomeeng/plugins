@@ -48,13 +48,27 @@ _CONVENTIONAL_SUBJECT_RE = re.compile(
     r"(\([a-z0-9._/-]+\))?!?: .+"
 )
 
-_AGENT_IDENTITY_RE = re.compile(
+_ATTRIBUTION_RE = re.compile(
+    r"\bco-authored-by\b"
+    r"|\bgenerated\s+with\b"
+    r"|conversation://[^\s`\"'<>)\]]+"
+    r"|https?://claude\.ai/code/session[^\s`\"'<>)\]]*",
+    re.IGNORECASE,
+)
+
+_AGENT_PROSE_RE = re.compile(
     r"\b("
     r"claude|codex|gemini|antigravity|openai|anthropic|"
-    r"co-authored-by|generated with|opus|sonnet|haiku|gpt-[0-9]"
+    r"opus|sonnet|haiku|gpt-[0-9]+"
     r")\b",
     re.IGNORECASE,
 )
+
+_FILENAME_WITH_EXT_RE = re.compile(
+    r"^[A-Za-z0-9._-]*[A-Za-z0-9_-]\.[A-Za-z][A-Za-z0-9]{0,9}$"
+)
+_LEADING_TOKEN_PUNCT = "()[]{}<>,;:'\"!?"
+_TRAILING_TOKEN_PUNCT = "()[]{}<>,;:'\"!?."
 
 _OPERATOR_WORD_RE = re.compile(
     r"\b(operator\s+(said|wrote|asked|told|replied|instructed|stated)|"
@@ -197,9 +211,91 @@ def _paths_to_add(
     return tuple(to_add)
 
 
+def _strip_fenced_code_blocks(text: str) -> str:
+    kept: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for line in text.splitlines():
+        if fence_char:
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+            if (
+                indent <= 3
+                and stripped.startswith(fence_char * fence_len)
+                and not stripped.strip(fence_char).strip()
+            ):
+                fence_char = ""
+                fence_len = 0
+            continue
+        match = _FENCE_RE.match(line)
+        if match is not None:
+            marker = match.group(1)
+            fence_char = marker[0]
+            fence_len = len(marker)
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _strip_inline_code_spans(text: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] != "`":
+            out.append(text[i])
+            i += 1
+            continue
+        j = i
+        while j < n and text[j] == "`":
+            j += 1
+        tick_len = j - i
+        k = j
+        closing = -1
+        while k < n:
+            if text[k] == "`":
+                m = k
+                while m < n and text[m] == "`":
+                    m += 1
+                if m - k == tick_len:
+                    closing = m
+                    break
+                k = m
+            else:
+                k += 1
+        if closing != -1:
+            out.append(" ")
+            i = closing
+        else:
+            out.append(text[i:j])
+            i = j
+    return "".join(out)
+
+
+def _strip_path_and_filename_tokens(text: str) -> str:
+    kept_lines: list[str] = []
+    for line in text.splitlines():
+        kept_tokens: list[str] = []
+        for token in line.split():
+            core = token.lstrip(_LEADING_TOKEN_PUNCT).rstrip(_TRAILING_TOKEN_PUNCT)
+            if not core:
+                continue
+            if "/" in core or _FILENAME_WITH_EXT_RE.match(core) is not None:
+                continue
+            kept_tokens.append(token)
+        kept_lines.append(" ".join(kept_tokens))
+    return "\n".join(kept_lines)
+
+
 def _contains_agent_identity(text: str) -> str | None:
-    match = _AGENT_IDENTITY_RE.search(text)
-    return match.group(0) if match is not None else None
+    attr_match = _ATTRIBUTION_RE.search(text)
+    if attr_match is not None:
+        return attr_match.group(0)
+    prose = _strip_fenced_code_blocks(text)
+    prose = _strip_inline_code_spans(prose)
+    prose = _strip_path_and_filename_tokens(prose)
+    prose_match = _AGENT_PROSE_RE.search(prose)
+    return prose_match.group(0) if prose_match is not None else None
 
 
 def _contains_operator_words(

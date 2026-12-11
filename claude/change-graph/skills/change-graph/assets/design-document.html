@@ -82,6 +82,7 @@
     }
     p {
       margin: 0 0 var(--space-4);
+      overflow-wrap: anywhere;
     }
     .meta {
       display: flex;
@@ -147,9 +148,12 @@
       border: var(--surface-border-width) solid var(--border);
       border-radius: var(--radius-lg);
       padding: var(--space-6);
+      min-width: 0;
+      overflow-wrap: anywhere;
     }
     .issues {
       display: grid;
+      grid-template-columns: minmax(0, 1fr);
       gap: var(--space-6);
     }
     .issue-head {
@@ -170,6 +174,7 @@
     }
     .options {
       display: grid;
+      grid-template-columns: minmax(0, 1fr);
       gap: var(--space-2);
       margin-bottom: var(--space-4);
     }
@@ -186,6 +191,7 @@
       display: flex;
       gap: var(--space-3);
       align-items: baseline;
+      min-width: 0;
     }
     .option:hover {
       border-color: var(--border);
@@ -200,11 +206,14 @@
     }
     .option .label {
       font-weight: var(--text-lg--font-weight);
+      flex: 1;
+      min-width: 0;
+      overflow-wrap: anywhere;
     }
     .option .rec {
       margin-left: auto;
-      font-size: var(--text-xs);
-      font-weight: var(--text-xs--font-weight);
+      font-size: var(--text-sm);
+      font-weight: var(--text-sm--font-weight);
       color: var(--accent);
       white-space: nowrap;
     }
@@ -214,14 +223,16 @@
       border-radius: var(--radius-md);
       padding: var(--space-4);
       color: var(--text-secondary);
+      min-width: 0;
+      overflow-wrap: anywhere;
     }
     .example .row + .row {
       margin-top: var(--space-3);
     }
     .example .k {
       display: block;
-      font-size: var(--text-xs);
-      font-weight: var(--text-xs--font-weight);
+      font-size: var(--text-sm);
+      font-weight: var(--text-sm--font-weight);
       color: var(--muted-foreground);
       margin-bottom: var(--space-1);
     }
@@ -284,6 +295,8 @@
     .section-body {
       margin-top: var(--space-4);
       color: var(--text-secondary);
+      min-width: 0;
+      overflow-wrap: anywhere;
     }
     .section-body strong {
       color: var(--foreground);
@@ -298,6 +311,7 @@
     .note {
       font-size: var(--text-sm);
       color: var(--muted-foreground);
+      overflow-wrap: anywhere;
     }
     table {
       width: 100%;
@@ -334,6 +348,19 @@
       }
       .issue {
         padding: var(--space-4);
+      }
+      .issue-head {
+        flex-wrap: wrap;
+      }
+      .option {
+        flex-wrap: wrap;
+      }
+      .option .rec {
+        flex-basis: 100%;
+        margin-left: 0;
+      }
+      .stepper {
+        flex-wrap: wrap;
       }
       td:first-child {
         width: auto;

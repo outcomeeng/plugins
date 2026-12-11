@@ -157,6 +157,12 @@ class AuditFindingInput:
     severity: str = "blocking"
 
 
+VALID_REVIEW_DISPOSITIONS: Final[frozenset[str]] = frozenset(
+    {"BLOCKING", "DEBT", "FILED", "STALE"}
+)
+VALID_REVIEW_VERDICTS: Final[frozenset[str]] = frozenset({"approved", "rejected"})
+
+
 @dataclass(frozen=True)
 class ReviewFindingInput:
     """Structured finding to record on a changeset review run."""
@@ -167,6 +173,10 @@ class ReviewFindingInput:
     path: str | None = None
     issues_entry: dict[str, str] | None = None
     base_ref_evidence: str | None = None
+    line: int | None = None
+    position: int | None = None
+    side: str | None = None
+    diff_hunk: str | None = None
 
 
 @dataclass
@@ -1313,18 +1323,297 @@ def _owning_node_dir(rel_path: str) -> str | None:
     return "/".join(parts[: last_node + 1])
 
 
+def load_review_judgment(judgment_file: Path) -> dict[str, Any]:
+    """Read and parse a JSON review judgment payload from disk."""
+    try:
+        raw_text = judgment_file.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise VerificationError(
+            "invalid_judgment",
+            f"cannot read judgment file {judgment_file}: {exc}",
+            detail={"judgmentFile": str(judgment_file)},
+        ) from exc
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise VerificationError(
+            "invalid_judgment",
+            f"judgment file {judgment_file} does not hold valid JSON: {exc}",
+            detail={"judgmentFile": str(judgment_file)},
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise VerificationError(
+            "invalid_judgment",
+            f"judgment file {judgment_file} must hold a JSON object",
+            detail={"judgmentFile": str(judgment_file)},
+        )
+    return parsed
+
+
+def validate_review_judgment(
+    judgment: Mapping[str, Any] | None,
+    *,
+    changed_files: Sequence[str],
+) -> tuple[list[str], list[ReviewFindingInput], str]:
+    """Validate Verifier judgment payload completeness, finding schemas, and verdict consistency."""
+    if judgment is None:
+        raise VerificationError(
+            "missing_judgment",
+            "review run requires --judgment-file holding the reviewing Verifier's judgedFiles, findings, and verdict",
+        )
+    if not isinstance(judgment, Mapping):
+        raise VerificationError(
+            "invalid_judgment",
+            "review judgment payload must be a JSON object",
+        )
+
+    raw_judged = judgment.get("judgedFiles")
+    if not isinstance(raw_judged, list):
+        raise VerificationError(
+            "invalid_judgment",
+            "judgment payload field 'judgedFiles' must be a list of file paths",
+        )
+    judged_files: list[str] = []
+    for item in raw_judged:
+        if not isinstance(item, str) or not item.strip():
+            raise VerificationError(
+                "invalid_judgment",
+                "each entry in 'judgedFiles' must be a non-empty string",
+            )
+        judged_files.append(Path(item.strip()).as_posix())
+
+    raw_findings = judgment.get("findings")
+    if not isinstance(raw_findings, list):
+        raise VerificationError(
+            "invalid_judgment",
+            "judgment payload field 'findings' must be a list",
+        )
+
+    parsed_findings: list[ReviewFindingInput] = []
+    for idx, raw_item in enumerate(raw_findings):
+        if not isinstance(raw_item, Mapping):
+            raise VerificationError(
+                "invalid_judgment",
+                f"finding at index {idx} must be a JSON object",
+            )
+        disposition = raw_item.get("disposition")
+        if (
+            not isinstance(disposition, str)
+            or disposition not in VALID_REVIEW_DISPOSITIONS
+        ):
+            raise VerificationError(
+                "invalid_judgment",
+                f"finding at index {idx} has invalid disposition {disposition!r}; "
+                f"expected one of {sorted(VALID_REVIEW_DISPOSITIONS)}",
+            )
+        summary = raw_item.get("summary")
+        if not isinstance(summary, str) or not summary.strip():
+            raise VerificationError(
+                "invalid_judgment",
+                f"finding at index {idx} requires a non-empty string 'summary'",
+            )
+        body = raw_item.get("body")
+        if not isinstance(body, str) or not body.strip():
+            raise VerificationError(
+                "invalid_judgment",
+                f"finding at index {idx} requires a non-empty string 'body'",
+            )
+
+        raw_path = raw_item.get("path")
+        path_val: str | None = None
+        if raw_path is not None:
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                raise VerificationError(
+                    "invalid_judgment",
+                    f"finding at index {idx} field 'path' must be a non-empty string when present",
+                )
+            path_val = Path(raw_path.strip()).as_posix()
+
+        raw_issues_entry = raw_item.get("issuesEntry")
+        if raw_issues_entry is None and "issues_entry" in raw_item:
+            raw_issues_entry = raw_item.get("issues_entry")
+        issues_entry_val: dict[str, str] | None = None
+        if raw_issues_entry is not None:
+            if not isinstance(raw_issues_entry, Mapping):
+                raise VerificationError(
+                    "invalid_judgment",
+                    f"finding at index {idx} field 'issuesEntry' must be an object",
+                )
+            ie_path = raw_issues_entry.get("path")
+            ie_heading = raw_issues_entry.get("heading")
+            if (
+                not isinstance(ie_path, str)
+                or not ie_path.strip()
+                or not isinstance(ie_heading, str)
+                or not ie_heading.strip()
+            ):
+                raise VerificationError(
+                    "invalid_judgment",
+                    f"finding at index {idx} 'issuesEntry' requires non-empty 'path' and 'heading'",
+                )
+            issues_entry_val = {
+                "path": ie_path.strip(),
+                "heading": ie_heading.strip(),
+            }
+        elif disposition in {"FILED", "STALE"}:
+            raise VerificationError(
+                "invalid_judgment",
+                f"finding at index {idx} with disposition {disposition!r} requires 'issuesEntry'",
+            )
+
+        raw_base_ev = raw_item.get("baseRefEvidence")
+        if raw_base_ev is None and "base_ref_evidence" in raw_item:
+            raw_base_ev = raw_item.get("base_ref_evidence")
+        base_ev_val: str | None = None
+        if raw_base_ev is not None:
+            if not isinstance(raw_base_ev, str) or not raw_base_ev.strip():
+                raise VerificationError(
+                    "invalid_judgment",
+                    f"finding at index {idx} field 'baseRefEvidence' must be a non-empty string",
+                )
+            base_ev_val = raw_base_ev.strip()
+        elif disposition == "FILED":
+            raise VerificationError(
+                "invalid_judgment",
+                f"finding at index {idx} with disposition 'FILED' requires 'baseRefEvidence'",
+            )
+
+        raw_line = raw_item.get("line")
+        line_val: int | None = None
+        if raw_line is not None:
+            if isinstance(raw_line, bool) or not isinstance(raw_line, int) or raw_line < 1:
+                raise VerificationError(
+                    "invalid_judgment",
+                    f"finding at index {idx} field 'line' must be a positive integer",
+                )
+            line_val = raw_line
+
+        raw_pos = raw_item.get("position")
+        pos_val: int | None = None
+        if raw_pos is not None:
+            if isinstance(raw_pos, bool) or not isinstance(raw_pos, int) or raw_pos < 1:
+                raise VerificationError(
+                    "invalid_judgment",
+                    f"finding at index {idx} field 'position' must be a positive integer",
+                )
+            pos_val = raw_pos
+
+        raw_side = raw_item.get("side")
+        side_val: str | None = None
+        if raw_side is not None:
+            if raw_side not in {"LEFT", "RIGHT"}:
+                raise VerificationError(
+                    "invalid_judgment",
+                    f"finding at index {idx} field 'side' must be 'LEFT' or 'RIGHT'",
+                )
+            side_val = raw_side
+
+        raw_hunk = raw_item.get("diffHunk")
+        if raw_hunk is None and "diff_hunk" in raw_item:
+            raw_hunk = raw_item.get("diff_hunk")
+        hunk_val: str | None = None
+        if raw_hunk is not None:
+            if not isinstance(raw_hunk, str) or not raw_hunk.strip():
+                raise VerificationError(
+                    "invalid_judgment",
+                    f"finding at index {idx} field 'diffHunk' must be a non-empty string",
+                )
+            hunk_val = raw_hunk
+
+        parsed_findings.append(
+            ReviewFindingInput(
+                disposition=disposition,
+                summary=summary.strip(),
+                body=body.strip(),
+                path=path_val,
+                issues_entry=issues_entry_val,
+                base_ref_evidence=base_ev_val,
+                line=line_val,
+                position=pos_val,
+                side=side_val,
+                diff_hunk=hunk_val,
+            )
+        )
+
+    raw_verdict = judgment.get("verdict")
+    if not isinstance(raw_verdict, str) or raw_verdict not in VALID_REVIEW_VERDICTS:
+        raise VerificationError(
+            "invalid_judgment",
+            f"judgment payload field 'verdict' must be 'approved' or 'rejected', got {raw_verdict!r}",
+        )
+
+    judged_set = set(judged_files)
+    missing_files = [
+        Path(rel).as_posix()
+        for rel in changed_files
+        if Path(rel).as_posix() not in judged_set
+    ]
+    if missing_files:
+        raise VerificationError(
+            "unread_file",
+            f"cannot seal review while changed file(s) remain missing from judgedFiles: {', '.join(missing_files)}",
+            detail={"unread": missing_files},
+        )
+
+    blocking_count = sum(1 for f in parsed_findings if f.disposition == "BLOCKING")
+    expected_verdict = "rejected" if blocking_count >= 1 else "approved"
+    if raw_verdict != expected_verdict:
+        raise VerificationError(
+            "verdict_mismatch",
+            f"judgment verdict {raw_verdict!r} mismatches blocking finding count ({blocking_count}); expected {expected_verdict!r}",
+            detail={
+                "verdict": raw_verdict,
+                "blockingFindings": blocking_count,
+                "expectedVerdict": expected_verdict,
+            },
+        )
+
+    return judged_files, parsed_findings, raw_verdict
+
+
+def _build_review_finding_payload(
+    item: ReviewFindingInput,
+    *,
+    head_sha: str,
+    default_side: str = "RIGHT",
+) -> dict[str, Any]:
+    finding_obj: dict[str, Any] = {
+        "disposition": item.disposition,
+        "summary": item.summary,
+    }
+    if item.issues_entry is not None:
+        finding_obj["issuesEntry"] = dict(item.issues_entry)
+    if item.base_ref_evidence is not None:
+        finding_obj["baseRefEvidence"] = item.base_ref_evidence
+
+    payload: dict[str, Any] = {
+        "originalCommit": head_sha,
+        "body": item.body,
+        "finding": finding_obj,
+    }
+    if item.path is not None:
+        payload["path"] = item.path
+        payload["side"] = item.side or default_side
+        payload["diffHunk"] = item.diff_hunk or "@@ -1,1 +1,1 @@"
+        if item.position is not None:
+            payload["position"] = item.position
+        else:
+            payload["line"] = item.line or 1
+    return payload
+
+
 def review_run(
     repo: Path,
     scope: str,
     *,
     fetched_base_ref: str | None = None,
+    judgment: Mapping[str, Any] | None = None,
+    judgment_file: Path | None = None,
     scratch_dir: Path | None = None,
-    standing_defects: Sequence[ReviewFindingInput] = (),
-    unread_override: Sequence[str] = (),
     runner: CommandRunner = default_runner,
     change_ref: str | None = None,
 ) -> dict[str, Any]:
-    """Review a committed changeset, reject stale-base, read every changed file, and seal a review run."""
+    """Review a committed changeset and seal the Verifier session's own judgment and findings."""
     base_ref, head_ref = _parse_scope_range(scope)
     try:
         base_sha = git_run(["rev-parse", base_ref], repo=repo, runner=runner).strip()
@@ -1360,10 +1649,28 @@ def review_run(
             continue
         parts = line.split("\t")
         status_code = parts[0][0]
-        rel = parts[-1].strip()
+        rel = Path(parts[-1].strip()).as_posix()
         changed_entries.append((status_code, rel))
 
-    unread_set = set(unread_override)
+    resolved_judgment = (
+        judgment
+        if judgment is not None
+        else (load_review_judgment(judgment_file) if judgment_file is not None else None)
+    )
+    judged_files, parsed_findings, verdict = validate_review_judgment(
+        resolved_judgment,
+        changed_files=[rel for _, rel in changed_entries],
+    )
+
+    changed_path_set = {rel for _, rel in changed_entries}
+    anchored_by_path: dict[str, list[ReviewFindingInput]] = {}
+    unanchored_findings: list[ReviewFindingInput] = []
+    for item in parsed_findings:
+        if item.path is not None and item.path in changed_path_set:
+            anchored_by_path.setdefault(item.path, []).append(item)
+        else:
+            unanchored_findings.append(item)
+
     canonical_scope = f"{base_sha}..{head_sha}"
 
     def _run_in(work_dir: Path) -> dict[str, Any]:
@@ -1391,40 +1698,11 @@ def review_run(
 
         for idx, (status_code, rel) in enumerate(changed_entries, start=1):
             is_deleted = status_code == "D"
-            file_findings: list[ReviewFindingInput] = []
             if not is_deleted:
-                if rel in unread_set:
-                    raise VerificationError(
-                        "unread_file",
-                        f"cannot approve review while changed authored file {rel!r} remains unread",
-                        detail={"unread": rel},
-                    )
-                content = _git_show(repo, head_sha, rel, runner=runner)
+                _git_show(repo, head_sha, rel, runner=runner)
                 read_files.append(rel)
 
-                if rel.endswith(".spec.md"):
-                    node_dir = _owning_node_dir(rel)
-                    if node_dir:
-                        stem_match = _NODE_SEG_RE.match(Path(node_dir).name)
-                        if stem_match and stem_match.group("slug") in ROLE_BUCKET_STEMS:
-                            file_findings.append(
-                                ReviewFindingInput(
-                                    disposition="BLOCKING",
-                                    summary=f"Role-bucket Node stem {stem_match.group('slug')!r} fails semantic density",
-                                    body=f"Node {node_dir} uses role-bucket stem {stem_match.group('slug')!r}.",
-                                    path=rel,
-                                )
-                            )
-                    if _INLINE_TAG_RE.search(content):
-                        file_findings.append(
-                            ReviewFindingInput(
-                                disposition="BLOCKING",
-                                summary="Spec contains forbidden inline verification tag",
-                                body=f"{rel} carries an inline tag instead of typed group headings.",
-                                path=rel,
-                            )
-                        )
-
+            file_findings = anchored_by_path.get(rel, [])
             scope_payload: dict[str, Any] = {
                 "path": rel,
                 "commit": base_sha if is_deleted else head_sha,
@@ -1441,51 +1719,34 @@ def review_run(
                 idempotency_key=f"review-scope-{idx}-{head_sha}",
             )
 
+            default_side = "LEFT" if is_deleted else "RIGHT"
             for f_idx, item in enumerate(file_findings, start=1):
-                finding_payload: dict[str, Any] = {
-                    "originalCommit": head_sha,
-                    "body": item.body,
-                    "finding": {
-                        "disposition": item.disposition,
-                        "summary": item.summary,
-                    },
-                }
-                if item.path:
-                    finding_payload["path"] = item.path
-                    finding_payload["side"] = "RIGHT"
-                    finding_payload["line"] = 1
-                    finding_payload["diffHunk"] = "@@ -1,1 +1,1 @@"
                 driver.add_finding(
-                    finding_payload,
+                    _build_review_finding_payload(
+                        item, head_sha=head_sha, default_side=default_side
+                    ),
                     idempotency_key=f"review-finding-{idx}-{f_idx}-{head_sha}",
                 )
                 if item.disposition == "BLOCKING":
                     blocking_count += 1
+                elif item.disposition == "FILED":
+                    filed_count += 1
 
-        for s_idx, standing in enumerate(standing_defects, start=1):
-            filed_payload: dict[str, Any] = {
-                "originalCommit": head_sha,
-                "body": standing.body,
-                "finding": {
-                    "disposition": "FILED",
-                    "summary": standing.summary,
-                    "issuesEntry": standing.issues_entry
-                    or {"path": "spx/ISSUES.md", "heading": standing.summary},
-                    "baseRefEvidence": standing.base_ref_evidence
-                    or f"standing defect observed on base {base_sha}",
-                },
-            }
+        for u_idx, item in enumerate(unanchored_findings, start=1):
             driver.add_finding(
-                filed_payload,
-                idempotency_key=f"review-filed-{s_idx}-{head_sha}",
+                _build_review_finding_payload(item, head_sha=head_sha),
+                idempotency_key=f"review-unanchored-{u_idx}-{head_sha}",
             )
-            filed_count += 1
+            if item.disposition == "BLOCKING":
+                blocking_count += 1
+            elif item.disposition == "FILED":
+                filed_count += 1
 
-        terminal = "approved" if blocking_count == 0 else "rejected"
-        sealed = driver.finish(terminal)
+        sealed = driver.finish(verdict)
         return {
             **sealed.to_dict(),
             "readFiles": read_files,
+            "judgedFiles": judged_files,
             "blockingFindings": blocking_count,
             "filedStandingDefects": filed_count,
         }
@@ -1907,6 +2168,7 @@ def main(
     rr.add_argument("scope")
     rr.add_argument("--repo", type=Path, required=True)
     rr.add_argument("--fetched-base", default=None)
+    rr.add_argument("--judgment-file", type=Path, default=None)
     rr.add_argument("--scratch-dir", type=Path, default=None)
     rr.add_argument("--change", default=None)
 
@@ -1997,6 +2259,7 @@ def main(
                     args.repo,
                     args.scope,
                     fetched_base_ref=args.fetched_base,
+                    judgment_file=args.judgment_file,
                     scratch_dir=args.scratch_dir,
                     change_ref=args.change,
                     runner=runner,
