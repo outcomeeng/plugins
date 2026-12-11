@@ -14,6 +14,7 @@ if _SCRIPTS_DIR not in sys.path:
 
 from launch import assemble_launch_prompt
 from layered_context import build_layered_context
+from role_rules import DEFAULT_MOVE_FOR_ROLE
 from runtime import CommandRunner, RuntimeCommandError, default_runner
 
 
@@ -35,7 +36,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print the Session Context layers for a Position or Role and move.",
     )
     role_parser.add_argument("role", help="Position or Role name.")
-    role_parser.add_argument("move", help="Move name for that Position or Role.")
+    role_parser.add_argument(
+        "move",
+        nargs="?",
+        default=None,
+        help="Move name for that Position or Role (defaults per Role when omitted).",
+    )
     role_parser.add_argument(
         "--repo", type=Path, default=None, help="Repository root for Query execution."
     )
@@ -146,9 +152,18 @@ def main(
 
     try:
         if args.command == "role":
+            resolved_move = args.move
+            if resolved_move is None:
+                role_key = args.role.strip().lower()
+                if role_key not in DEFAULT_MOVE_FOR_ROLE:
+                    known = ", ".join(sorted(DEFAULT_MOVE_FOR_ROLE))
+                    raise ValueError(
+                        f"unknown role {args.role!r}; expected one of {known}"
+                    )
+                resolved_move = DEFAULT_MOVE_FOR_ROLE[role_key]
             layered_result = build_layered_context(
                 args.role,
-                args.move,
+                resolved_move,
                 repo=args.repo,
                 target=args.target,
                 session_state=_read_optional_file(args.session_state_file),

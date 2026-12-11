@@ -16,7 +16,7 @@ Judge the committed skill bundle against every rule below. Record one blocking f
 
 - `description-trigger`: The `description` in `SKILL.md` front matter is written in third person, states what the skill acts on and when to invoke it, and names the trigger keywords that activate it.
 - `no-trigger-overlap`: Two skills shipped by the Product never claim the same trigger keywords or overlapping activation scope in their descriptions.
-- `body-concise-timeless`: The `SKILL.md` body states only what the model does not already know, uses consistent terms, holds no time-sensitive or dated text, and specifies stricter low-freedom steps where a mistake is costly.
+- `body-concise-timeless`: The `SKILL.md` body states only what the model does not already know, uses consistent terms, holds no time-sensitive or dated text (including negative migration narration or forbidden-methodology-path bans that narrate retired layouts or legacy paths — including naming a methodology path to forbid reading it — instead of stating what the skill invokes positively), and specifies stricter low-freedom steps where a mistake is costly.
 - `script-output-readable`: Every bundled script the skill invokes solves fragile deterministic steps directly and emits concise, agent-readable output.
 
 ## Plugin source format
@@ -42,9 +42,9 @@ Judge the committed skill bundle against every rule below. Record one blocking f
 
 ## Methodology carriage and Role launch
 
-- `one-context-skill`: Every skill and Role agent receives its Role rules and Context from `/product-graph context` and holds no rule of a Role.
+- `one-context-skill`: Every skill and Role agent receives its Role rules and Context positively from `/product-graph context` — loading Role Context through `/product-graph context role` for Role or Position execution moves, or `/product-graph context launch` when launching a Role session — and holds no rule of a Role; reject any Role- or Position-operating skill that omits positive Role Context loading through `/product-graph context role` (or `/product-graph context launch` for session-launching moves).
 - `no-methodology-read`: No skill or agent definition tells a session to read an external methodology file or Role Part, or to invoke a skill that loads context by search or judgment.
-- `no-chapter-shipped`: No skill, agent definition, or context layer names a methodology chapter, path, version, or commit.
+- `no-chapter-shipped`: No skill, agent definition, or context layer names a methodology chapter, path, version, or commit — including naming a methodology path inside a negative prohibition or forbidden-methodology-path ban forbidding the session from reading it.
 - `context-by-query`: Every Context handed to a session is the verbatim output of a named Query.
 - `launch-on-step`: A skill starts a Role session only at an explicit step through `/product-graph context launch`, passing no launcher reasoning, Fixer instructions, or prior verdicts to a Verifier.
 
@@ -67,7 +67,9 @@ Apply when the skill bundles scripts under `scripts/`:
 
 ## Verdict rules
 
-- Reject a `SKILL.md` that names a methodology chapter path under `no-chapter-shipped`.
+- Reject a `SKILL.md` that names a methodology chapter, path, version, or commit (including naming a methodology path inside a forbidden-methodology-path ban) under `no-chapter-shipped`.
+- Reject a `SKILL.md` that carries negative migration narration or a forbidden-methodology-path ban (time-sensitive or dated narration of retired layouts or legacy paths instead of stating what the skill invokes positively) under `body-concise-timeless` (and also under `no-chapter-shipped` when it names a methodology path).
+- Reject a Role- or Position-operating `SKILL.md` that omits positive Role Context loading through `/product-graph context role` (or `/product-graph context launch` for session-launching moves) under `one-context-skill`.
 - Reject a `SKILL.md` that lacks a command table under `one-command-table`.
 - Reject a skill accompanied by a fixture-only skill test under `no-fixture-only-skill-check`.
 - Reject any other breached rule above with one blocking finding per breached rule slug.
