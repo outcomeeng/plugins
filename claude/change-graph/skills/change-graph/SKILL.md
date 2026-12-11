@@ -45,13 +45,13 @@ The `design` command group uses the assets shipped under this skill directory:
 
 1. **Load Refinement Context.** Invoke `/product-graph context role <director|maintainer|contributor> refine` to load Role rules and the `Refinement` Query Context.
    - Result: Role rules and current Change Context loaded from `/product-graph context`.
-2. **Run the form check on a Draft file.** Write the Change Draft as Markdown with YAML front matter (metadata keys and body) into `<scratch>/draft.md` and run:
+2. **Run the form check on a Draft file.** Write the Change Draft as Markdown with YAML front matter (metadata keys and body) into `<scratch>/draft.md` and run (offline by default; pass `--check-store` to query the Change Store for Parent lookup and duplicate open Changes):
 
    ```bash
-   python3 "${CLAUDE_SKILL_DIR}/../../scripts/record.py" check --root <repo-root> --draft <scratch>/draft.md
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/record.py" check --root <repo-root> --draft <scratch>/draft.md [--published <scratch>/published.md] [--operator-instruction <text> | --operator-instruction-file <scratch>/instruction.txt] [--parent-rationale <text> | --parent-rationale-file <scratch>/rationale.txt] [--parent-output <text> | --parent-output-file <scratch>/parent-output.txt] [--check-store] [--allow-duplicate]
    ```
 
-   - Result: JSON report listing zero findings on a valid Draft or one rule-named finding per breach.
+   - Result: JSON report listing zero findings on a valid Draft (plus matched Parent `ref`, `title`, and `output` or `duplicate_check_partial` when `--check-store` runs) or rule-named findings including `root-change-authorization`, `parent-match-rationale`, and `duplicate-open-change`.
 
 ## record create
 
@@ -60,10 +60,10 @@ The `design` command group uses the assets shipped under this skill directory:
 2. **Record the new Change through the Change Store.** Write the Change Draft as Markdown with YAML front matter (all metadata keys including `design`, followed by the body) into `<scratch>/draft.md` and run:
 
    ```bash
-   python3 "${CLAUDE_SKILL_DIR}/../../scripts/record.py" record --root <repo-root> --draft <scratch>/draft.md
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/record.py" record --root <repo-root> --draft <scratch>/draft.md [--operator-instruction <text> | --operator-instruction-file <scratch>/instruction.txt] [--parent-rationale <text> | --parent-rationale-file <scratch>/rationale.txt] [--allow-duplicate]
    ```
 
-   - Result: newly created Change record in the declared Change Store at `Proposed` / `Submitted` with `design` preserved.
+   - Result: newly created Change record in the declared Change Store at `Proposed` / `Submitted` with `design` preserved (and matched Parent `ref`, `title`, and `output` for Children), or a refusal with zero store writes naming `root-change-authorization`, `parent-match-rationale`, or `duplicate-open-change`.
 
 ## record publish
 

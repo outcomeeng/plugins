@@ -73,6 +73,7 @@ _CONTROLLER_RULES = """\
 _REFINER_RULES = """\
 ### Discovery and Refinement
 - Discovery turns observed use, Outcomes, Operator judgment, and the Delta into Proposed Changes, ending at each Change's own Priority decision (setting Priority, Primary Value, and Investment); every Child takes its own Priority decision.
+- Never record a new root Change (`parent: null`) without direct Operator instruction. Never attach a new Change to an existing Parent unless that Change is implicitly or explicitly required to exist by that Parent. Route unparented defects or ideas to the owning Node's `ISSUES.md` (or a Design Document candidate list for one Operator batch ask) instead of opening speculative `Proposed` Changes.
 - Refinement leaves every repository unchanged; turn prioritized Output into Declarations an Applier can apply with no product judgment of its own.
 - Record every Change at Proposed with Statement of Intent (Output, Why, Verification in at most 120 words) and title (at most 15 words). Verification names the cheapest verification that shows the Output and never names a gate the Declarations do not need.
 - Link one Design Document whenever a Change changes a decision or requires behavior or architecture judgment; keep every open question with two to six options, worked examples, a recommendation, and one ask to the Operator until decided, and move every Operator answer straight into a Declarations line and Resolved issues.

@@ -78,6 +78,126 @@ else:
 TITLE_WORD_LIMIT: Final = 15
 INTENT_WORD_LIMIT: Final = 120
 NODE_BOUND: Final = 5
+PARENT_RATIONALE_MIN_WORDS: Final = 5
+DUPLICATE_JACCARD_THRESHOLD: Final = 0.50
+DUPLICATE_MIN_SHARED_TOKENS: Final = 2
+OPEN_LIFECYCLES: Final[tuple[str, ...]] = ("Available", "Submitted")
+
+_TOKEN_RE: Final = re.compile(r"[a-z0-9]+")
+_ENGLISH_STOPWORDS: Final[frozenset[str]] = frozenset(
+    {
+        "about",
+        "above",
+        "across",
+        "after",
+        "against",
+        "all",
+        "along",
+        "also",
+        "and",
+        "any",
+        "are",
+        "around",
+        "because",
+        "been",
+        "before",
+        "behind",
+        "being",
+        "below",
+        "between",
+        "beyond",
+        "both",
+        "but",
+        "can",
+        "could",
+        "did",
+        "does",
+        "doing",
+        "during",
+        "each",
+        "few",
+        "for",
+        "from",
+        "had",
+        "has",
+        "have",
+        "having",
+        "her",
+        "here",
+        "him",
+        "his",
+        "how",
+        "however",
+        "into",
+        "its",
+        "just",
+        "may",
+        "might",
+        "more",
+        "most",
+        "must",
+        "near",
+        "nor",
+        "not",
+        "now",
+        "off",
+        "only",
+        "onto",
+        "other",
+        "our",
+        "out",
+        "over",
+        "own",
+        "per",
+        "same",
+        "shall",
+        "she",
+        "should",
+        "since",
+        "some",
+        "such",
+        "than",
+        "that",
+        "the",
+        "their",
+        "them",
+        "then",
+        "there",
+        "therefore",
+        "these",
+        "they",
+        "this",
+        "those",
+        "through",
+        "thus",
+        "too",
+        "under",
+        "unless",
+        "until",
+        "very",
+        "via",
+        "was",
+        "were",
+        "what",
+        "when",
+        "where",
+        "whether",
+        "which",
+        "while",
+        "who",
+        "whom",
+        "whose",
+        "why",
+        "will",
+        "with",
+        "within",
+        "without",
+        "would",
+        "yet",
+        "you",
+        "your",
+    }
+)
 
 NODE_KINDS: Final[frozenset[str]] = frozenset(
     {
@@ -192,15 +312,22 @@ class FormCheckResult:
     references: list[ReferenceHit] = field(default_factory=list)
     node_subsections: int = 0
     design_bundle_subsections: int = 0
+    matched_parent: dict[str, str] | None = None
+    duplicate_check_partial: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "status": "pass" if self.passed else "fail",
             "findings": [item.to_dict() for item in self.findings],
             "references": [item.to_dict() for item in self.references],
             "node_subsections": self.node_subsections,
             "design_bundle_subsections": self.design_bundle_subsections,
         }
+        if self.matched_parent is not None:
+            payload["matched_parent"] = dict(self.matched_parent)
+        if self.duplicate_check_partial:
+            payload["duplicate_check_partial"] = True
+        return payload
 
 
 @dataclass(frozen=True)
@@ -1367,6 +1494,297 @@ def parse_wip_policy(grant_record_path: Path | None, product: str) -> WipPolicy:
     )
 
 
+def _normalize_title(title: str) -> str:
+    return " ".join(_TOKEN_RE.findall(title.lower()))
+
+
+def _substantive_tokens(text: str) -> frozenset[str]:
+    return frozenset(
+        tok
+        for tok in _TOKEN_RE.findall(text.lower())
+        if len(tok) >= 3 and tok not in _ENGLISH_STOPWORDS
+    )
+
+
+def _extract_statement_output(body: str) -> str:
+    for name, sec_lines in _extract_sections(body):
+        if name != "Statement of Intent":
+            continue
+        collecting = False
+        parts: list[str] = []
+        for raw_line in sec_lines:
+            stripped = raw_line.strip()
+            if not stripped:
+                if collecting:
+                    break
+                continue
+            if stripped.startswith("- Output:"):
+                collecting = True
+                rest = stripped[len("- Output:") :].strip()
+                if rest:
+                    parts.append(rest)
+                continue
+            if collecting:
+                if stripped.startswith("- "):
+                    break
+                parts.append(stripped)
+        if parts:
+            return " ".join(parts).strip()
+    return ""
+
+
+def _resolve_text_argument(
+    inline: str | None,
+    file_path: Path | None,
+) -> str | None:
+    if file_path is not None:
+        return file_path.read_text(encoding="utf-8")
+    return inline
+
+
+def _check_root_change_authorization(
+    operator_instruction: str | None,
+) -> list[FormFinding]:
+    if isinstance(operator_instruction, str) and operator_instruction.strip():
+        return []
+    return [
+        FormFinding(
+            rule="root-change-authorization",
+            location="front-matter.parent",
+            detail=(
+                "root-change-authorization: recording a new root Change (parent: null) "
+                "requires a direct Operator instruction citation via --operator-instruction "
+                "or --operator-instruction-file"
+            ),
+        )
+    ]
+
+
+def _check_parent_match_rationale(
+    parent_ref: str,
+    *,
+    parent_rationale: str | None,
+    parent_output: str | None = None,
+    store: ChangeStore | None = None,
+) -> tuple[list[FormFinding], dict[str, str] | None]:
+    rationale_text = (
+        parent_rationale.strip() if isinstance(parent_rationale, str) else ""
+    )
+    if not rationale_text:
+        return (
+            [
+                FormFinding(
+                    rule="parent-match-rationale",
+                    location="front-matter.parent",
+                    detail=(
+                        f"parent-match-rationale: Child Draft naming Parent {parent_ref!r} "
+                        "requires --parent-rationale or --parent-rationale-file"
+                    ),
+                )
+            ],
+            None,
+        )
+
+    words = rationale_text.split()
+    if len(words) < PARENT_RATIONALE_MIN_WORDS:
+        return (
+            [
+                FormFinding(
+                    rule="parent-match-rationale",
+                    location="front-matter.parent",
+                    detail=(
+                        f"parent-match-rationale: rationale has {len(words)} words; "
+                        f"minimum is {PARENT_RATIONALE_MIN_WORDS}"
+                    ),
+                )
+            ],
+            None,
+        )
+
+    matched_parent: dict[str, str] | None = None
+    resolved_output: str | None = None
+
+    if store is not None:
+        try:
+            parent_resp = store.read_record(
+                parent_ref,
+                include_history=False,
+                include_transitions=False,
+            )
+        except ChangeStoreError as exc:
+            return (
+                [
+                    FormFinding(
+                        rule="parent-match-rationale",
+                        location="front-matter.parent",
+                        detail=(
+                            f"parent-match-rationale: Parent Change {parent_ref!r} "
+                            f"could not be read from Change Store ({exc.message})"
+                        ),
+                    )
+                ],
+                None,
+            )
+        parent_rec = parent_resp["record"]
+        parent_title = str(parent_rec.get("title") or "")
+        resolved_output = _extract_statement_output(str(parent_rec.get("body") or ""))
+        matched_parent = {
+            "ref": str(parent_rec.get("ref") or parent_ref),
+            "title": parent_title,
+            "output": resolved_output,
+        }
+    elif parent_output is not None:
+        resolved_output = parent_output.strip()
+
+    if resolved_output is not None:
+        rationale_tokens = _substantive_tokens(rationale_text)
+        output_tokens = _substantive_tokens(resolved_output)
+        if not (rationale_tokens & output_tokens):
+            return (
+                [
+                    FormFinding(
+                        rule="parent-match-rationale",
+                        location="front-matter.parent",
+                        detail=(
+                            f"parent-match-rationale: rationale shares 0 substantive tokens "
+                            f"with Parent {parent_ref!r} Output"
+                        ),
+                    )
+                ],
+                None,
+            )
+
+    return ([], matched_parent)
+
+
+def _check_duplicate_open_change(
+    draft: ChangeDraft,
+    *,
+    store: ChangeStore,
+    allow_duplicate: bool = False,
+    listed: Mapping[str, Any] | None = None,
+) -> tuple[list[FormFinding], bool]:
+    product = str(draft.metadata.get("product") or "")
+    effective_listed = (
+        listed
+        if listed is not None
+        else store.list_records(product=product, lifecycle=list(OPEN_LIFECYCLES))
+    )
+    partial = bool(effective_listed.get("partial", False))
+    if allow_duplicate:
+        return ([], partial)
+
+    cand_title = str(draft.metadata.get("title") or "")
+    cand_norm_title = _normalize_title(cand_title)
+    cand_output = _extract_statement_output(draft.body)
+    cand_tokens = _substantive_tokens(f"{cand_title} {cand_output}")
+
+    matches: list[tuple[str, str]] = []
+    for rec in effective_listed.get("records", []):
+        if rec.get("product") != product:
+            continue
+        if rec.get("lifecycle") not in OPEN_LIFECYCLES:
+            continue
+        rec_ref = str(rec.get("ref") or "")
+        rec_title = str(rec.get("title") or "")
+        rec_norm_title = _normalize_title(rec_title)
+        title_equal = bool(cand_norm_title) and cand_norm_title == rec_norm_title
+
+        rec_output = _extract_statement_output(str(rec.get("body") or ""))
+        rec_tokens = _substantive_tokens(f"{rec_title} {rec_output}")
+        shared = cand_tokens & rec_tokens
+        union = cand_tokens | rec_tokens
+        jaccard_match = (
+            len(shared) >= DUPLICATE_MIN_SHARED_TOKENS
+            and len(union) > 0
+            and (len(shared) / len(union)) >= DUPLICATE_JACCARD_THRESHOLD
+        )
+
+        if title_equal or jaccard_match:
+            matches.append((rec_ref, rec_title))
+
+    if not matches:
+        return ([], partial)
+
+    match_desc = ", ".join(f"{ref} ({title!r})" for ref, title in matches)
+    return (
+        [
+            FormFinding(
+                rule="duplicate-open-change",
+                location="front-matter.title",
+                detail=(
+                    f"duplicate-open-change: Draft duplicates open Change(s) {match_desc}; "
+                    "reuse an existing Change or pass --allow-duplicate"
+                ),
+            )
+        ],
+        partial,
+    )
+
+
+def check_draft(
+    draft: ChangeDraft,
+    *,
+    repo_root: Path | None = None,
+    body_size_limit: int = DEFAULT_BODY_SIZE_LIMIT,
+    published_draft: ChangeDraft | None = None,
+    dated_history_globs: Sequence[str] = (),
+    operator_instruction: str | None = None,
+    parent_rationale: str | None = None,
+    parent_output: str | None = None,
+    store: ChangeStore | None = None,
+    allow_duplicate: bool = False,
+    runner: CommandRunner = default_runner,
+) -> FormCheckResult:
+    """Run standard form check plus creation-only guards on new Proposed Drafts."""
+    result = check_form(
+        draft,
+        repo_root=repo_root,
+        body_size_limit=body_size_limit,
+        published_draft=published_draft,
+        dated_history_globs=dated_history_globs,
+        runner=runner,
+    )
+    maturity = draft.metadata.get("maturity")
+    is_new_proposed = published_draft is None and maturity in (None, "Proposed")
+    if not is_new_proposed:
+        return result
+
+    findings = list(result.findings)
+    matched_parent: dict[str, str] | None = None
+    duplicate_check_partial = False
+
+    parent = draft.metadata.get("parent")
+    if parent is None:
+        findings.extend(_check_root_change_authorization(operator_instruction))
+    elif isinstance(parent, str) and CHANGE_REF_RE.fullmatch(parent):
+        parent_findings, matched_parent = _check_parent_match_rationale(
+            parent,
+            parent_rationale=parent_rationale,
+            parent_output=parent_output,
+            store=store,
+        )
+        findings.extend(parent_findings)
+
+    if store is not None:
+        dup_findings, duplicate_check_partial = _check_duplicate_open_change(
+            draft,
+            store=store,
+            allow_duplicate=allow_duplicate,
+        )
+        findings.extend(dup_findings)
+
+    return FormCheckResult(
+        passed=len(findings) == 0,
+        findings=findings,
+        references=list(result.references),
+        node_subsections=result.node_subsections,
+        design_bundle_subsections=result.design_bundle_subsections,
+        matched_parent=matched_parent,
+        duplicate_check_partial=duplicate_check_partial,
+    )
+
+
 def record_new_change(
     store: ChangeStore,
     draft: ChangeDraft,
@@ -1375,10 +1793,14 @@ def record_new_change(
     grant_record_path: Path | None = None,
     actor: str | None = None,
     override_wip: bool = False,
+    operator_instruction: str | None = None,
+    parent_rationale: str | None = None,
+    allow_duplicate: bool = False,
     dated_history_globs: Sequence[str] = (),
     runner: CommandRunner = default_runner,
 ) -> dict[str, Any]:
-    """Check form, enforce Proposed-only and WIP limit, and record a new Change."""
+    """Enforce creation guards in exact order and record a new Proposed Change."""
+    # 1. proposed-only
     requested_maturity = draft.metadata.get("maturity")
     if requested_maturity is not None and requested_maturity != "Proposed":
         finding = FormFinding(
@@ -1397,6 +1819,7 @@ def record_new_change(
     normalized_meta["lifecycle"] = "Submitted"
     normalized_draft = ChangeDraft(metadata=normalized_meta, body=draft.body)
 
+    # 2. standard check_form rules
     check = check_form(
         normalized_draft,
         repo_root=repo_root,
@@ -1411,19 +1834,45 @@ def record_new_change(
             findings=check.findings,
         )
 
+    # 3. root-change-authorization (parent is None) or parent-match-rationale (parent is not None)
+    matched_parent: dict[str, str] | None = None
+    parent = normalized_meta.get("parent")
+    if parent is None:
+        root_findings = _check_root_change_authorization(operator_instruction)
+        if root_findings:
+            raise RecordOperationError(
+                "root-change-authorization",
+                root_findings[0].detail,
+                findings=root_findings,
+            )
+    else:
+        parent_findings, matched_parent = _check_parent_match_rationale(
+            str(parent),
+            parent_rationale=parent_rationale,
+            store=store,
+        )
+        if parent_findings:
+            raise RecordOperationError(
+                "parent-match-rationale",
+                parent_findings[0].detail,
+                findings=parent_findings,
+            )
+
+    # 4. wip-limit
     product = str(normalized_meta["product"])
+    listed_open: dict[str, Any] | None = None
     wip_policy = parse_wip_policy(grant_record_path, product)
     if wip_policy.limit is not None:
-        listed = store.list_records(
+        listed_open = store.list_records(
             product=product,
-            lifecycle=["Available", "Submitted"],
+            lifecycle=list(OPEN_LIFECYCLES),
         )
-        if listed.get("partial"):
+        if listed_open.get("partial"):
             raise ChangeStoreError(
                 "partial_read",
                 f"open-Change listing for {product!r} was partial; cannot evaluate WIP limit",
             )
-        open_count = len(listed["records"])
+        open_count = len(listed_open["records"])
         if open_count >= wip_policy.limit:
             authorized = override_wip and (
                 actor == "Operator"
@@ -1442,7 +1891,26 @@ def record_new_change(
                     findings=[finding],
                 )
 
-    return store.record_change(normalized_meta, normalized_draft.body)
+    # 5. duplicate-open-change
+    dup_findings, duplicate_check_partial = _check_duplicate_open_change(
+        normalized_draft,
+        store=store,
+        allow_duplicate=allow_duplicate,
+        listed=listed_open,
+    )
+    if dup_findings:
+        raise RecordOperationError(
+            "duplicate-open-change",
+            dup_findings[0].detail,
+            findings=dup_findings,
+        )
+
+    recorded = dict(store.record_change(normalized_meta, normalized_draft.body))
+    if matched_parent is not None:
+        recorded["matched_parent"] = matched_parent
+    if duplicate_check_partial:
+        recorded["duplicate_check_partial"] = True
+    return recorded
 
 
 def publish_change_revision(
@@ -1540,6 +2008,7 @@ def main(
     argv: Sequence[str] | None = None,
     *,
     runner: CommandRunner = default_runner,
+    store: ChangeStore | None = None,
 ) -> int:
     """Command-line entry point for form check, recording, and revision publish."""
     parser = argparse.ArgumentParser(
@@ -1552,6 +2021,14 @@ def main(
     check_p.add_argument("--root", type=Path, required=True)
     check_p.add_argument("--draft", type=Path, required=True)
     check_p.add_argument("--published", type=Path, default=None)
+    check_p.add_argument("--operator-instruction", type=str, default=None)
+    check_p.add_argument("--operator-instruction-file", type=Path, default=None)
+    check_p.add_argument("--parent-rationale", type=str, default=None)
+    check_p.add_argument("--parent-rationale-file", type=Path, default=None)
+    check_p.add_argument("--parent-output", type=str, default=None)
+    check_p.add_argument("--parent-output-file", type=Path, default=None)
+    check_p.add_argument("--check-store", action="store_true")
+    check_p.add_argument("--allow-duplicate", action="store_true")
 
     rec_p = subparsers.add_parser("record", help="Record a new Proposed Change.")
     rec_p.add_argument("--root", type=Path, required=True)
@@ -1559,6 +2036,11 @@ def main(
     rec_p.add_argument("--grant-record", type=Path, default=None)
     rec_p.add_argument("--actor", type=str, default=None)
     rec_p.add_argument("--override-wip", action="store_true")
+    rec_p.add_argument("--operator-instruction", type=str, default=None)
+    rec_p.add_argument("--operator-instruction-file", type=Path, default=None)
+    rec_p.add_argument("--parent-rationale", type=str, default=None)
+    rec_p.add_argument("--parent-rationale-file", type=Path, default=None)
+    rec_p.add_argument("--allow-duplicate", action="store_true")
 
     pub_p = subparsers.add_parser("publish", help="Publish a revision of a Change.")
     pub_p.add_argument("--root", type=Path, required=True)
@@ -1577,25 +2059,55 @@ def main(
                 if args.published is not None
                 else None
             )
-            result = check_form(
+            active_store: ChangeStore | None = None
+            if args.check_store:
+                active_store = (
+                    store if store is not None else open_store(args.root, runner=runner)
+                )
+            result = check_draft(
                 draft,
                 repo_root=args.root,
+                body_size_limit=(
+                    active_store.body_size_limit
+                    if active_store is not None
+                    else DEFAULT_BODY_SIZE_LIMIT
+                ),
                 published_draft=published,
+                operator_instruction=_resolve_text_argument(
+                    args.operator_instruction, args.operator_instruction_file
+                ),
+                parent_rationale=_resolve_text_argument(
+                    args.parent_rationale, args.parent_rationale_file
+                ),
+                parent_output=_resolve_text_argument(
+                    args.parent_output, args.parent_output_file
+                ),
+                store=active_store,
+                allow_duplicate=args.allow_duplicate,
                 runner=runner,
             )
             print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
             return 0 if result.passed else 1
 
-        store = open_store(args.root, runner=runner)
+        active_store = (
+            store if store is not None else open_store(args.root, runner=runner)
+        )
         if args.command == "record":
             draft = parse_draft(args.draft.read_text(encoding="utf-8"))
             output = record_new_change(
-                store,
+                active_store,
                 draft,
                 repo_root=args.root,
                 grant_record_path=args.grant_record,
                 actor=args.actor,
                 override_wip=args.override_wip,
+                operator_instruction=_resolve_text_argument(
+                    args.operator_instruction, args.operator_instruction_file
+                ),
+                parent_rationale=_resolve_text_argument(
+                    args.parent_rationale, args.parent_rationale_file
+                ),
+                allow_duplicate=args.allow_duplicate,
                 runner=runner,
             )
             print(json.dumps(output, indent=2, sort_keys=True))
@@ -1613,7 +2125,7 @@ def main(
             elif args.design is not None:
                 patch = {"design": args.design}
             output = publish_change_revision(
-                store,
+                active_store,
                 args.ref,
                 args.expected_revision,
                 draft=draft_obj,
