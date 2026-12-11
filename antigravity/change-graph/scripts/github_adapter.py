@@ -127,9 +127,10 @@ _QUERY_COMMENTS: Final = (
     "issue(number:$n){comments(first:100,after:$after){pageInfo{hasNextPage endCursor}"
     " nodes{id url createdAt body}}}}}"
 )
+_CLOSED_LIFECYCLES: Final[frozenset[str]] = frozenset({"Applied", "Abandoned"})
 _QUERY_LIST_ISSUES: Final = (
-    "query($o:String!,$r:String!,$after:String){repository(owner:$o,name:$r){"
-    "issues(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{"
+    "query($o:String!,$r:String!,$after:String,$f:IssueFilters){repository(owner:$o,name:$r){"
+    "issues(first:100,after:$after,filterBy:$f){pageInfo{hasNextPage endCursor} nodes{"
     "id number title body state createdAt lastEditedAt assignees(first:10){nodes{login}}"
     " comments(first:100){pageInfo{hasNextPage} nodes{id url createdAt body}}"
     " blockedBy(first:100){pageInfo{hasNextPage} nodes{number repository{nameWithOwner}}}"
@@ -158,6 +159,41 @@ _YAML_BLOCK_RE: Final = re.compile(
     re.DOTALL,
 )
 _ISO_PREFIX_RE: Final = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
+
+
+def _build_list_records_filter(
+    product: str | None,
+    lifecycle: Sequence[str] | None,
+) -> dict[str, Any]:
+    unique_lifecycles = list(dict.fromkeys(lifecycle)) if lifecycle else []
+    if unique_lifecycles and all(
+        val not in _CLOSED_LIFECYCLES for val in unique_lifecycles
+    ):
+        states = ["OPEN"]
+    elif unique_lifecycles and all(
+        val in _CLOSED_LIFECYCLES for val in unique_lifecycles
+    ):
+        states = ["CLOSED"]
+    else:
+        states = ["OPEN", "CLOSED"]
+
+    issue_field_values: list[dict[str, str]] = []
+    if product is not None:
+        issue_field_values.append(
+            {"fieldName": "Product", "singleSelectOptionValue": product}
+        )
+    if len(unique_lifecycles) == 1:
+        issue_field_values.append(
+            {
+                "fieldName": "Lifecycle",
+                "singleSelectOptionValue": unique_lifecycles[0],
+            }
+        )
+
+    issue_filter: dict[str, Any] = {"states": states}
+    if issue_field_values:
+        issue_filter["issueFieldValues"] = issue_field_values
+    return issue_filter
 
 
 def _parse_change_ref(ref: str, declared_repo: str) -> tuple[str, str, int]:
@@ -990,6 +1026,7 @@ class GitHubChangeStore:
         if limit < 1:
             raise ValueError("page_bound must be at least 1")
         allowed_lifecycles = set(lifecycle) if lifecycle else None
+        issue_filter = _build_list_records_filter(product, lifecycle)
 
         def _do(scratch_dir: Path) -> dict[str, Any]:
             records: list[dict[str, Any]] = []
@@ -1001,7 +1038,12 @@ class GitHubChangeStore:
                 pages += 1
                 data = self._graphql(
                     _QUERY_LIST_ISSUES,
-                    {"o": self.owner, "r": self.repo_name, "after": after},
+                    {
+                        "o": self.owner,
+                        "r": self.repo_name,
+                        "after": after,
+                        "f": issue_filter,
+                    },
                     scratch_dir=scratch_dir,
                 )
                 conn = (data.get("repository") or {}).get("issues") or {}

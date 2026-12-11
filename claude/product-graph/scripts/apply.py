@@ -65,6 +65,17 @@ _OPERATOR_WORD_RE = re.compile(
 _DECISION_RECORD_RE = re.compile(r"(?:^|/)\d+-[a-z0-9-]+[.](?:adr|pdr)[.]md$")
 _PRODUCT_PART_MARKER = "\n## This repository\n"
 _UNSAFE_INLINE_CHARS = ("\n", "\r", "`", "'", '"', "$", ";", "|", "&", "<", ">")
+_FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_STAND_IN_RE = re.compile(
+    r"[Ww]hen\s+`([^`]+)`\s+is\s+skipped\b"
+    r"(?:`[^`]+`|[^.\n]|[.](?!\s|$))*?"
+    r"\bwait\s+for\s+a\s+passing\s+`(@[^`\s]+)`\s+review\b"
+)
+_VIEW_JOB_LINK_RE = re.compile(
+    r"\[View job\]\(https://github\.com/([^/\s]+)/([^/\s]+)/actions/runs/(\d+)(?:/[^)\s]*)?\)"
+)
+_STAND_IN_APP_LOGINS: frozenset[str] = frozenset({"claude", "claude[bot]"})
 
 
 class ApplyError(RuntimeError):
@@ -119,11 +130,15 @@ def _paths_to_add(
     """
     to_add: list[str] = []
     for path in paths:
-        in_index = _git_checked(["ls-files", "--cached", "--", path], repo=repo, runner=runner).strip()
+        in_index = _git_checked(
+            ["ls-files", "--cached", "--", path], repo=repo, runner=runner
+        ).strip()
         if in_index or os.path.lexists(repo / path):
             to_add.append(path)
             continue
-        in_head = _git(["ls-tree", "--name-only", "HEAD", "--", path], repo=repo, runner=runner)
+        in_head = _git(
+            ["ls-tree", "--name-only", "HEAD", "--", path], repo=repo, runner=runner
+        )
         if in_head.returncode != 0 or not in_head.stdout.strip():
             raise ApplyError(
                 f"path {path!r} stands in neither the working tree, the index nor the head commit"
@@ -158,10 +173,19 @@ class ProductPartPolicy:
     merge_transport: str = "gh-pr"  # "gh-pr" | "git-merge"
     merge_method: str = "merge"  # "merge" | "squash"
     required_checks: tuple[str, ...] = ()
+    other_checks: str = "passed-or-skipped"  # "passed-or-skipped" | "not-read"
+    stand_in_reviews: tuple[tuple[str, str], ...] = ()
     required_reviews: tuple[str, ...] = ()
     deploy_commands: tuple[tuple[str, ...], ...] = ()
     release_commands: tuple[tuple[str, ...], ...] = ()
     source_path: str | None = None
+
+    def stand_in_for(self, check_name: str) -> str | None:
+        """Return the stand-in review trigger configured for a skipped check, if any."""
+        for named_check, trigger in self.stand_in_reviews:
+            if named_check == check_name:
+                return trigger
+        return None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -170,6 +194,8 @@ class ProductPartPolicy:
             "merge_transport": self.merge_transport,
             "merge_method": self.merge_method,
             "required_checks": list(self.required_checks),
+            "other_checks": self.other_checks,
+            "stand_in_reviews": dict(self.stand_in_reviews),
             "required_reviews": list(self.required_reviews),
             "deploy_commands": [list(cmd) for cmd in self.deploy_commands],
             "release_commands": [list(cmd) for cmd in self.release_commands],
@@ -226,12 +252,42 @@ def parse_product_part_text(
 
     checks: list[str] = []
     for check_match in re.finditer(
-        r"the\s+`([a-zA-Z0-9._/-]+)`\s+check\s+passes",
+        r"the\s+`([^`]+)`\s+check\s+passes",
         part,
     ):
-        name = check_match.group(1)
-        if name not in checks:
+        name = check_match.group(1).strip()
+        if name and name not in checks:
             checks.append(name)
+
+    for group_match in re.finditer(
+        r"every\s+check\s+run\s+on\s+its\s+head\s+passes,\s+([^.\n]+?)\s+among\s+them",
+        part,
+        re.IGNORECASE,
+    ):
+        for raw_name in re.findall(r"`([^`]+)`", group_match.group(1)):
+            name = raw_name.strip()
+            if name and name not in checks:
+                checks.append(name)
+
+    asks_all_checks = bool(
+        re.search(
+            r"every\s+check\s+run\s+on\s+its\s+head\s+passes",
+            part,
+            re.IGNORECASE,
+        )
+    )
+    other_checks = (
+        "passed-or-skipped" if (asks_all_checks or not checks) else "not-read"
+    )
+
+    stand_ins: list[tuple[str, str]] = []
+    seen_stand_in_checks: set[str] = set()
+    for stand_in_match in _STAND_IN_RE.finditer(part):
+        check_name = stand_in_match.group(1).strip()
+        trigger = stand_in_match.group(2).strip()
+        if check_name and trigger and check_name not in seen_stand_in_checks:
+            seen_stand_in_checks.add(check_name)
+            stand_ins.append((check_name, trigger))
 
     reviews: list[str] = []
     for rev_match in re.finditer(
@@ -260,6 +316,8 @@ def parse_product_part_text(
         merge_transport=merge_transport,
         merge_method=merge_method,
         required_checks=tuple(checks),
+        other_checks=other_checks,
+        stand_in_reviews=tuple(stand_ins),
         required_reviews=tuple(reviews),
         deploy_commands=tuple(deploy_cmds),
         release_commands=tuple(release_cmds),
@@ -278,12 +336,25 @@ def load_product_part_policy(
         raw = json.loads(policy_file.read_text(encoding="utf-8"))
         if not isinstance(raw, Mapping):
             raise ApplyError("policy file must hold a JSON object")
+        raw_stand_ins = raw.get("stand_in_reviews", {})
+        parsed_stand_ins: list[tuple[str, str]] = []
+        if isinstance(raw_stand_ins, Mapping):
+            for k, v in raw_stand_ins.items():
+                parsed_stand_ins.append((str(k), str(v)))
+        elif isinstance(raw_stand_ins, Sequence) and not isinstance(
+            raw_stand_ins, (str, bytes)
+        ):
+            for entry in raw_stand_ins:
+                if isinstance(entry, Sequence) and len(entry) == 2:
+                    parsed_stand_ins.append((str(entry[0]), str(entry[1])))
         return ProductPartPolicy(
             default_branch=str(raw.get("default_branch", "main")),
             sync_strategy=str(raw.get("sync_strategy", "rebase")),
             merge_transport=str(raw.get("merge_transport", "gh-pr")),
             merge_method=str(raw.get("merge_method", "merge")),
             required_checks=tuple(str(c) for c in raw.get("required_checks", ())),
+            other_checks=str(raw.get("other_checks", "passed-or-skipped")),
+            stand_in_reviews=tuple(parsed_stand_ins),
             required_reviews=tuple(str(r) for r in raw.get("required_reviews", ())),
             deploy_commands=tuple(
                 tuple(str(tok) for tok in cmd) for cmd in raw.get("deploy_commands", ())
@@ -866,11 +937,212 @@ def list_pr_checks_bounded(
         conclusion = str(item.get("conclusion", "")).upper()
         if status != "COMPLETED":
             checks[name] = "pending"
-        elif conclusion in {"SUCCESS", "NEUTRAL", "SKIPPED"}:
+        elif conclusion == "SKIPPED":
+            checks[name] = "skipped"
+        elif conclusion in {"SUCCESS", "NEUTRAL"}:
             checks[name] = "passed"
         else:
             checks[name] = "failing"
     return checks, result.partial
+
+
+def format_stand_in_request_comment(trigger: str, head_sha: str) -> str:
+    """Format the stand-in review request comment from the parsed trigger and full head SHA."""
+    return (
+        f"{trigger} please review head {head_sha} and end with "
+        f"`No blocking finding at {head_sha}` alone on a line if there are no blocking findings."
+    )
+
+
+def _resolve_pr_number(pr_ref: str, pr_number: int | None) -> int | None:
+    if pr_number is not None:
+        return pr_number
+    cleaned = pr_ref.strip().lstrip("#")
+    if cleaned.isdigit():
+        return int(cleaned)
+    match = re.search(r"/pull/(\d+)(?:[/?#].*)?$", pr_ref.strip())
+    if match is not None:
+        return int(match.group(1))
+    return None
+
+
+def list_pr_comments_bounded(
+    owner: str,
+    repo_name: str,
+    pr_number: int,
+    *,
+    max_pages: int = DEFAULT_MAX_PAGES,
+    scratch_dir: Path | None = None,
+    runner: CommandRunner = default_runner,
+    cwd: Path | None = None,
+) -> tuple[tuple[dict[str, Any], ...], bool]:
+    """Read paginated PR issue comments with an explicit page bound and partial reporting."""
+    query = (
+        "query($owner: String!, $name: String!, $number: Int!, $cursor: String) {"
+        " repository(owner: $owner, name: $name) {"
+        "  pullRequest(number: $number) {"
+        "   comments(first: 100, after: $cursor) {"
+        "    pageInfo { hasNextPage endCursor }"
+        "    nodes { body author { __typename login } }"
+        "   }"
+        "  }"
+        " }"
+        "}"
+    )
+
+    def _extract(payload: Mapping[str, Any]) -> GraphQLPage:
+        repo_obj = payload.get("data", {}).get("repository", {})
+        pr_obj = repo_obj.get("pullRequest", {})
+        comments = pr_obj.get("comments") or {}
+        page_info = comments.get("pageInfo") or {}
+        nodes = tuple(n for n in comments.get("nodes", ()) if isinstance(n, dict))
+        return GraphQLPage(
+            items=nodes,
+            has_next_page=bool(page_info.get("hasNextPage", False)),
+            end_cursor=page_info.get("endCursor"),
+        )
+
+    result = graphql_paginate(
+        query,
+        extract_page=_extract,
+        variables={"owner": owner, "name": repo_name, "number": pr_number},
+        max_pages=max_pages,
+        scratch_dir=scratch_dir,
+        runner=runner,
+        cwd=cwd,
+    )
+    return result.items, result.partial
+
+
+def get_workflow_run_conclusion(
+    owner: str,
+    repo_name: str,
+    run_id: str,
+    *,
+    runner: CommandRunner = default_runner,
+    cwd: Path | None = None,
+) -> str | None:
+    """Read one workflow run's conclusion via gh api."""
+    proc = invoke_command(
+        ["gh", "api", f"repos/{owner}/{repo_name}/actions/runs/{run_id}"],
+        runner=runner,
+        cwd=cwd,
+    )
+    if proc.returncode != 0:
+        return None
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    conclusion = parsed.get("conclusion")
+    if conclusion is None:
+        return None
+    return str(conclusion).strip().lower()
+
+
+def _is_stand_in_app_author(author: Any) -> bool:
+    if not isinstance(author, Mapping):
+        return False
+    login = str(author.get("login", "")).strip().lower()
+    if login not in _STAND_IN_APP_LOGINS:
+        return False
+    typename = str(author.get("__typename", author.get("type", ""))).strip()
+    if typename:
+        return typename.lower() == "bot"
+    return login == "claude[bot]"
+
+
+def _comment_holds_standalone_verdict_line(body: str, head_sha: str) -> bool:
+    if _FULL_SHA_RE.match(head_sha) is None:
+        return False
+    expected_sha = head_sha.lower()
+    prefix = "No blocking finding at "
+    in_fence_char: str | None = None
+    in_fence_len = 0
+    for line in body.splitlines():
+        fence_match = _FENCE_RE.match(line)
+        if fence_match is not None:
+            marker = fence_match.group(1)
+            if in_fence_char is None:
+                in_fence_char = marker[0]
+                in_fence_len = len(marker)
+            elif marker[0] == in_fence_char and len(marker) >= in_fence_len:
+                in_fence_char = None
+                in_fence_len = 0
+            continue
+        if in_fence_char is not None:
+            continue
+        stripped_right = line.rstrip(" \t")
+        if stripped_right.startswith("    "):
+            continue
+        candidate = stripped_right.lstrip(" ")
+        if candidate.startswith(prefix):
+            sha_part = candidate[len(prefix) :]
+            if len(sha_part) == 40 and sha_part.lower() == expected_sha:
+                return True
+    return False
+
+
+def _extract_own_view_job_run_id(body: str, owner: str, repo_name: str) -> str | None:
+    in_fence_char: str | None = None
+    in_fence_len = 0
+    for line in body.splitlines():
+        fence_match = _FENCE_RE.match(line)
+        if fence_match is not None:
+            marker = fence_match.group(1)
+            if in_fence_char is None:
+                in_fence_char = marker[0]
+                in_fence_len = len(marker)
+            elif marker[0] == in_fence_char and len(marker) >= in_fence_len:
+                in_fence_char = None
+                in_fence_len = 0
+            continue
+        if in_fence_char is not None:
+            continue
+        if line.lstrip().startswith(">"):
+            continue
+        link_match = _VIEW_JOB_LINK_RE.search(line)
+        if link_match is not None:
+            link_owner, link_repo, run_id = link_match.groups()
+            if (
+                link_owner.lower() == owner.lower()
+                and link_repo.lower() == repo_name.lower()
+            ):
+                return run_id
+            return None
+    return None
+
+
+def _has_valid_stand_in_review(
+    comments: Sequence[Mapping[str, Any]],
+    *,
+    owner: str,
+    repo_name: str,
+    head_sha: str,
+    runner: CommandRunner,
+    cwd: Path,
+) -> bool:
+    for comment in comments:
+        if not _is_stand_in_app_author(comment.get("author")):
+            continue
+        body = str(comment.get("body", ""))
+        if not _comment_holds_standalone_verdict_line(body, head_sha):
+            continue
+        run_id = _extract_own_view_job_run_id(body, owner, repo_name)
+        if run_id is None:
+            continue
+        conclusion = get_workflow_run_conclusion(
+            owner,
+            repo_name,
+            run_id,
+            runner=runner,
+            cwd=cwd,
+        )
+        if conclusion == "success":
+            return True
+    return False
 
 
 def _record_unrelated_defects(
@@ -1001,15 +1273,81 @@ def merge_through_gates(
             f"check listing hit page bound ({max_pages}); partial check state refused"
         )
 
-    required_check_names = (
-        resolved_policy.required_checks
-        if resolved_policy.required_checks
-        else tuple(sorted(checks_map.keys()))
-    )
-    for check_name in required_check_names:
-        state = checks_map.get(check_name, "missing").lower()
-        if state != "passed":
-            mr_reasons.append(f"required check {check_name!r} is {state}")
+    resolved_pr_number = _resolve_pr_number(pr_ref, pr_number)
+    cached_comments: tuple[dict[str, Any], ...] | None = None
+    comments_partial = False
+
+    def _load_stand_in_comments() -> tuple[tuple[dict[str, Any], ...], bool]:
+        nonlocal cached_comments, comments_partial
+        if cached_comments is not None:
+            return cached_comments, comments_partial
+        if resolved_pr_number is None or "/" not in pr_target:
+            cached_comments = ()
+            comments_partial = False
+            return cached_comments, comments_partial
+        owner, repo_name = pr_target.split("/", 1)
+        cached_comments, comments_partial = list_pr_comments_bounded(
+            owner,
+            repo_name,
+            resolved_pr_number,
+            max_pages=max_pages,
+            scratch_dir=scratch_dir,
+            runner=runner,
+            cwd=repo,
+        )
+        return cached_comments, comments_partial
+
+    for check_name in resolved_policy.required_checks:
+        state = checks_map.get(check_name, "missing").strip().lower()
+        if state == "passed":
+            continue
+        if state == "skipped":
+            stand_in_trigger = resolved_policy.stand_in_for(check_name)
+            if stand_in_trigger is None:
+                mr_reasons.append(f"required check {check_name!r} is skipped")
+                continue
+            request_comment = format_stand_in_request_comment(
+                stand_in_trigger, head_sha
+            )
+            if resolved_pr_number is None or "/" not in pr_target:
+                mr_reasons.append(
+                    f"required check {check_name!r} is skipped without a valid "
+                    f"{stand_in_trigger} stand-in review; post request comment: {request_comment}"
+                )
+                continue
+            comments, c_partial = _load_stand_in_comments()
+            if c_partial:
+                partial = True
+                mr_reasons.append(
+                    f"comment listing hit page bound ({max_pages}) while verifying "
+                    f"{stand_in_trigger} stand-in review for {check_name!r}; "
+                    f"post request comment: {request_comment}"
+                )
+                continue
+            owner, repo_name = pr_target.split("/", 1)
+            if not _has_valid_stand_in_review(
+                comments,
+                owner=owner,
+                repo_name=repo_name,
+                head_sha=head_sha,
+                runner=runner,
+                cwd=repo,
+            ):
+                mr_reasons.append(
+                    f"required check {check_name!r} is skipped without a valid "
+                    f"{stand_in_trigger} stand-in review; post request comment: {request_comment}"
+                )
+            continue
+        mr_reasons.append(f"required check {check_name!r} is {state}")
+
+    if resolved_policy.other_checks == "passed-or-skipped":
+        named_checks = set(resolved_policy.required_checks)
+        for check_name in sorted(checks_map.keys()):
+            if check_name in named_checks:
+                continue
+            state = checks_map[check_name].strip().lower()
+            if state not in {"passed", "skipped"}:
+                mr_reasons.append(f"check {check_name!r} is {state}")
 
     review_needed = _requires_review(
         malleability, verification_readiness, resolved_policy
