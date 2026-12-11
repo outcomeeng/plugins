@@ -1368,6 +1368,55 @@ def _requires_review(
     return bool(policy.required_reviews)
 
 
+def _read_github_merge_commit(
+    pr_ref: str,
+    pr_target: str,
+    *,
+    repo: Path,
+    runner: CommandRunner,
+) -> tuple[str | None, str | None]:
+    view_proc = invoke_command(
+        [
+            "gh",
+            "pr",
+            "view",
+            pr_ref,
+            "--repo",
+            pr_target,
+            "--json",
+            "mergeCommit",
+        ],
+        runner=runner,
+        cwd=repo,
+    )
+    if view_proc.returncode != 0:
+        detail = (view_proc.stderr or view_proc.stdout).strip()
+        return (
+            None,
+            f"GitHub merge commit could not be read via gh pr view: {detail}",
+        )
+    try:
+        payload = json.loads(view_proc.stdout)
+    except json.JSONDecodeError:
+        return (
+            None,
+            "GitHub merge commit missing or invalid: gh pr view returned non-JSON output",
+        )
+    if not isinstance(payload, dict):
+        return (
+            None,
+            "GitHub merge commit missing or invalid: gh pr view payload was not a JSON object",
+        )
+    merge_obj = payload.get("mergeCommit")
+    oid = merge_obj.get("oid") if isinstance(merge_obj, dict) else None
+    if not isinstance(oid, str) or _FULL_SHA_RE.match(oid.strip()) is None:
+        return (
+            None,
+            f"GitHub merge commit missing or invalid mergeCommit.oid: {oid!r}",
+        )
+    return oid.strip(), None
+
+
 def merge_through_gates(
     repo: Path,
     *,
@@ -1648,11 +1697,28 @@ def merge_through_gates(
                 partial=partial,
                 reasons=(f"gh pr merge failed: {detail}",),
             )
-        merge_commit = (
-            merge_proc.stdout.strip().splitlines()[-1].strip()
-            if merge_proc.stdout.strip()
-            else head_sha
+        merge_commit, merge_commit_error = _read_github_merge_commit(
+            pr_ref,
+            pr_target,
+            repo=repo,
+            runner=runner,
         )
+        if merge_commit is None:
+            return MergeGateResult(
+                status="blocked",
+                gates_passed=("VERIFICATION_READINESS",),
+                blocked_gate="MERGE_READINESS",
+                least_malleability=malleability,
+                merge_transport=resolved_policy.merge_transport,
+                merge_method=resolved_policy.merge_method,
+                merge_commit=None,
+                recorded_issues=recorded_issues,
+                partial=partial,
+                reasons=(
+                    merge_commit_error
+                    or "GitHub merge commit missing from gh pr view --json mergeCommit",
+                ),
+            )
 
     # Gate 3: DEPLOYMENT_READINESS
     for cmd in resolved_policy.deploy_commands:

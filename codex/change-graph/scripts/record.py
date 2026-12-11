@@ -1607,6 +1607,18 @@ def publish_change_revision(
     merged: dict[str, Any] = {key: current.get(key) for key in DRAFT_METADATA_KEYS}
     merged.update(patch)
     findings = _check_metadata(merged)
+    for field_name in ("maturity", "lifecycle"):
+        if field_name in patch and patch[field_name] != current.get(field_name):
+            findings.append(
+                FormFinding(
+                    rule="transition-only-field",
+                    location=f"front-matter.{field_name}",
+                    detail=(
+                        f"cannot change {field_name} from {current.get(field_name)!r} "
+                        f"to {patch[field_name]!r} via publish; use a Transition instead"
+                    ),
+                )
+            )
     if writes_body:
         check_draft = ChangeDraft(metadata=merged, body=str(target_body))
         body_findings, _ = _check_body(check_draft, store.body_size_limit)

@@ -1,6 +1,6 @@
 {
   "name": "product-graph",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "description": "Product Tree moves, layered Role context, and isolated Role session launch prompts",
   "author": {
     "name": "Outcome Engineering"
