@@ -1,4 +1,4 @@
-"""Start, record, and seal file-scoped spx audit runs for /skill audit."""
+"""Start, pre-gate, record, carry-forward, and seal file-scoped spx audit runs for /skill audit."""
 
 from __future__ import annotations
 
@@ -7,9 +7,29 @@ import json
 import subprocess
 import sys
 import tempfile
+import tomllib
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol
+
+GOVERNING_PATHS: tuple[str, ...] = (
+    "spx/31-artifact-kinds.domain/21-skill.domain/15-skill-form.adr.md",
+    "spx/31-artifact-kinds.domain/21-skill.domain/25-skill-verification.adr.md",
+    "src/plugins/skill/skills/skill/references/rubric.md",
+)
+
+JUST_PREGATE_RECIPES: tuple[str, ...] = (
+    "fmt-check",
+    "plugin-check",
+    "plugin-version-check",
+)
+
+JUSTFILE_NAMES: tuple[str, ...] = (
+    "justfile",
+    "Justfile",
+    ".justfile",
+    ".Justfile",
+)
 
 
 class CommandRunner(Protocol):
@@ -68,8 +88,8 @@ def _parse_first_json_object(raw: str) -> dict[str, Any]:
     return obj
 
 
-def resolve_skill_target(repo: Path, target: str) -> tuple[str, tuple[str, ...]]:
-    """Resolve a skill directory or SKILL.md path inside repo to posix path and bundle files."""
+def _resolve_target_paths(repo: Path, target: str) -> tuple[str, str]:
+    """Resolve a skill directory or SKILL.md path inside repo to POSIX skill and bundle paths."""
     repo_resolved = repo.resolve()
     raw_path = Path(target)
     candidate = (
@@ -97,12 +117,87 @@ def resolve_skill_target(repo: Path, target: str) -> tuple[str, tuple[str, ...]]
         )
 
     skill_rel = skill_file.relative_to(repo_resolved).as_posix()
-    bundle_files = tuple(
+    bundle_dir_rel = bundle_dir.relative_to(repo_resolved).as_posix()
+    return skill_rel, bundle_dir_rel
+
+
+def enumerate_committed_bundle_files(
+    repo: Path,
+    bundle_dir_rel: str,
+    commit_sha: str,
+    *,
+    runner: CommandRunner = default_runner,
+) -> tuple[str, ...]:
+    """Enumerate committed files under bundle_dir_rel at commit_sha via git ls-tree."""
+    raw = _run_checked(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "ls-tree",
+            "-r",
+            "--name-only",
+            commit_sha,
+            "--",
+            bundle_dir_rel,
+        ],
+        runner=runner,
+        cwd=repo,
+    )
+    files = tuple(
         sorted(
-            p.relative_to(repo_resolved).as_posix()
-            for p in bundle_dir.rglob("*")
-            if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"
+            {
+                line.strip()
+                for line in raw.splitlines()
+                if line.strip()
+                and "__pycache__" not in Path(line.strip()).parts
+                and not line.strip().endswith(".pyc")
+            }
         )
+    )
+    if not files:
+        raise AuditRunError(
+            f"dirty_target: no committed files under {bundle_dir_rel} at {commit_sha}"
+        )
+    return files
+
+
+def enumerate_committed_governing_paths(
+    repo: Path,
+    commit_sha: str,
+    *,
+    runner: CommandRunner = default_runner,
+) -> tuple[str, ...]:
+    """Return governing skill rule and rubric paths committed at commit_sha."""
+    raw = _run_checked(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "ls-tree",
+            "--name-only",
+            commit_sha,
+            "--",
+            *GOVERNING_PATHS,
+        ],
+        runner=runner,
+        cwd=repo,
+    )
+    return tuple(sorted({line.strip() for line in raw.splitlines() if line.strip()}))
+
+
+def resolve_skill_target(
+    repo: Path,
+    target: str,
+    *,
+    commit: str | None = None,
+    runner: CommandRunner = default_runner,
+) -> tuple[str, tuple[str, ...]]:
+    """Resolve a skill directory or SKILL.md path inside repo to POSIX path and committed bundle files."""
+    skill_rel, bundle_dir_rel = _resolve_target_paths(repo, target)
+    commit_sha = resolve_commit(repo, commit, runner=runner)
+    bundle_files = enumerate_committed_bundle_files(
+        repo, bundle_dir_rel, commit_sha, runner=runner
     )
     return skill_rel, bundle_files
 
@@ -125,6 +220,178 @@ def resolve_spx_version(repo: Path, *, runner: CommandRunner) -> str:
     return version
 
 
+def _read_plugin_version(manifest_path: Path) -> str | None:
+    if not manifest_path.is_file():
+        return None
+    try:
+        parsed = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise AuditRunError(f"failed to parse {manifest_path}: {exc}") from exc
+    version = parsed.get("version")
+    if isinstance(version, str) and version.strip():
+        return version.strip()
+    return None
+
+
+def resolve_plugin_versions(
+    repo: Path, *, plugin_version: str | None = None
+) -> tuple[str, str]:
+    """Return (skillOwningPluginVersion, agentOwningPluginVersion) from plugin.toml or override."""
+    if plugin_version is not None:
+        return plugin_version, plugin_version
+
+    repo_resolved = repo.resolve()
+    skill_manifest = repo_resolved / "src" / "plugins" / "skill" / "plugin.toml"
+    agent_manifest = repo_resolved / "src" / "plugins" / "product-graph" / "plugin.toml"
+    bundled_manifest = Path(__file__).resolve().parents[3] / "plugin.toml"
+
+    skill_ver = _read_plugin_version(skill_manifest) or _read_plugin_version(
+        bundled_manifest
+    )
+    if skill_ver is None:
+        raise AuditRunError("unable to resolve skill plugin version from plugin.toml")
+
+    agent_ver = _read_plugin_version(agent_manifest) or skill_ver
+    return skill_ver, agent_ver
+
+
+def check_dirty_target(
+    repo: Path,
+    bundle_dir_rel: str,
+    *,
+    runner: CommandRunner = default_runner,
+) -> None:
+    """Refuse when the target skill directory has uncommitted edits or untracked files."""
+    proc = runner(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "status",
+            "--porcelain",
+            "-uall",
+            "--",
+            bundle_dir_rel,
+        ],
+        cwd=repo,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise AuditRunError(f"dirty_target: git status check failed: {detail}")
+    dirty_lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if dirty_lines:
+        raise AuditRunError(
+            f"dirty_target: uncommitted edits or untracked files under {bundle_dir_rel}: "
+            f"{', '.join(dirty_lines)}"
+        )
+
+
+def _has_justfile(repo_resolved: Path) -> bool:
+    return any((repo_resolved / name).is_file() for name in JUSTFILE_NAMES)
+
+
+def _declared_just_recipes(
+    repo: Path, *, runner: CommandRunner = default_runner
+) -> set[str]:
+    if not _has_justfile(repo.resolve()):
+        return set()
+    proc = runner(["just", "--summary"], cwd=repo, check=False)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise AuditRunError(
+            f"pre_gate_failed: command just --summary exited {proc.returncode}: {detail}"
+        )
+    return set(proc.stdout.split())
+
+
+def collect_pre_gate_commands(
+    repo: Path,
+    *,
+    commit_sha: str,
+    base: str = "origin/main",
+    runner: CommandRunner = default_runner,
+) -> list[list[str]]:
+    """Collect repo-present deterministic pre-gate commands in execution order."""
+    repo_resolved = repo.resolve()
+    commands: list[list[str]] = []
+
+    recipes = _declared_just_recipes(repo, runner=runner)
+    for recipe in JUST_PREGATE_RECIPES:
+        if recipe in recipes:
+            commands.append(["just", recipe])
+
+    if (repo_resolved / "spx").is_dir():
+        commands.append(["spx", "-C", str(repo), "test"])
+
+    step_gate_rel = Path("tools", "step_gate.py")
+    if (repo_resolved / step_gate_rel).is_file():
+        commands.append(
+            [
+                "python3",
+                step_gate_rel.as_posix(),
+                "--repo",
+                str(repo),
+                "--base",
+                base,
+                "--head",
+                commit_sha,
+                "--no-audit-files",
+                "--no-review-runs",
+            ]
+        )
+
+    return commands
+
+
+def run_pre_gate(
+    repo: Path,
+    target: str,
+    *,
+    commit: str | None = None,
+    base: str = "origin/main",
+    runner: CommandRunner = default_runner,
+) -> dict[str, Any]:
+    """Enforce HEAD match, clean target tree, committed-SHA enumeration, and repo-present pre-gates."""
+    skill_rel, bundle_dir_rel = _resolve_target_paths(repo, target)
+    commit_sha = resolve_commit(repo, commit, runner=runner)
+    if commit is not None:
+        head_sha = resolve_commit(repo, "HEAD", runner=runner)
+        if commit_sha != head_sha:
+            raise AuditRunError(
+                f"commit_not_head: subject commit {commit_sha} does not match checked-out HEAD {head_sha}"
+            )
+    check_dirty_target(repo, bundle_dir_rel, runner=runner)
+    bundle_files = enumerate_committed_bundle_files(
+        repo, bundle_dir_rel, commit_sha, runner=runner
+    )
+    if skill_rel not in bundle_files:
+        raise AuditRunError(
+            f"dirty_target: {skill_rel} is not committed at {commit_sha}"
+        )
+
+    checks: list[dict[str, Any]] = []
+    for cmd in collect_pre_gate_commands(
+        repo, commit_sha=commit_sha, base=base, runner=runner
+    ):
+        proc = runner(cmd, cwd=repo, check=False)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()
+            raise AuditRunError(
+                f"pre_gate_failed: command {' '.join(cmd)} exited {proc.returncode}: {detail}"
+            )
+        checks.append({"command": list(cmd), "returncode": proc.returncode})
+
+    return {
+        "passed": True,
+        "scope": skill_rel,
+        "commit": commit_sha,
+        "base": base,
+        "bundleFiles": list(bundle_files),
+        "checks": checks,
+    }
+
+
 def _producer_identity() -> dict[str, str]:
     return {
         "producerKind": "skill",
@@ -136,10 +403,12 @@ def _producer_identity() -> dict[str, str]:
     }
 
 
-def _producer_provenance(plugin_version: str, tool_version: str) -> dict[str, str]:
+def _producer_provenance(
+    skill_version: str, agent_version: str, tool_version: str
+) -> dict[str, str]:
     return {
-        "agentOwningPluginVersion": plugin_version,
-        "skillOwningPluginVersion": plugin_version,
+        "agentOwningPluginVersion": agent_version,
+        "skillOwningPluginVersion": skill_version,
         "toolVersion": tool_version,
     }
 
@@ -160,19 +429,22 @@ def start_run(
     *,
     scratch_dir: Path,
     commit: str | None = None,
+    base: str = "origin/main",
     change: str | None = None,
     verifier: str = "agent:verifier",
     runner: CommandRunner = default_runner,
 ) -> dict[str, Any]:
-    """Start a file-scoped audit run on target naming the committed SHA in its input."""
-    skill_rel, bundle_files = resolve_skill_target(repo, target)
-    commit_sha = resolve_commit(repo, commit, runner=runner)
+    """Run deterministic pre-gates and start a file-scoped audit run naming the committed SHA."""
+    pre = run_pre_gate(repo, target, commit=commit, base=base, runner=runner)
+    skill_rel = str(pre["scope"])
+    commit_sha = str(pre["commit"])
+    bundle_files = list(pre["bundleFiles"])
     input_file = _write_json(
         scratch_dir / "audit-start-input.json",
         {
             "path": skill_rel,
             "commit": commit_sha,
-            "bundleFiles": list(bundle_files),
+            "bundleFiles": bundle_files,
         },
     )
     args = [
@@ -204,8 +476,9 @@ def start_run(
         "runToken": run_token,
         "scope": skill_rel,
         "commit": commit_sha,
-        "bundleFiles": list(bundle_files),
+        "bundleFiles": bundle_files,
         "inputFile": str(input_file),
+        "preGate": pre["checks"],
     }
 
 
@@ -216,13 +489,21 @@ def record_scope(
     commit: str,
     run_token: str,
     scratch_dir: Path,
-    plugin_version: str = "0.1.0",
+    plugin_version: str | None = None,
     runner: CommandRunner = default_runner,
 ) -> dict[str, Any]:
-    """Record the audited scope unit for a started file-scoped skill audit run."""
-    skill_rel, bundle_files = resolve_skill_target(repo, target)
+    """Record the audited scope unit with committed bundle and governing paths."""
+    skill_rel, bundle_dir_rel = _resolve_target_paths(repo, target)
     commit_sha = resolve_commit(repo, commit, runner=runner)
+    bundle_files = enumerate_committed_bundle_files(
+        repo, bundle_dir_rel, commit_sha, runner=runner
+    )
+    governing_files = enumerate_committed_governing_paths(
+        repo, commit_sha, runner=runner
+    )
+    judged_paths = sorted(set(bundle_files) | set(governing_files))
     tool_version = resolve_spx_version(repo, runner=runner)
+    skill_ver, agent_ver = resolve_plugin_versions(repo, plugin_version=plugin_version)
     unit = _unit_id(skill_rel, commit_sha)
     producer = _producer_identity()
     payload_file = _write_json(
@@ -240,8 +521,10 @@ def record_scope(
             },
             "expectedProducer": producer,
             "recordedByRunDriver": producer,
-            "producerProvenance": _producer_provenance(plugin_version, tool_version),
-            "judgedPaths": list(bundle_files),
+            "producerProvenance": _producer_provenance(
+                skill_ver, agent_ver, tool_version
+            ),
+            "judgedPaths": judged_paths,
         },
     )
     raw = _run_checked(
@@ -272,6 +555,7 @@ def record_scope(
     result = _parse_first_json_object(raw)
     result["unitId"] = unit
     result["payloadFile"] = str(payload_file)
+    result["judgedPaths"] = judged_paths
     return result
 
 
@@ -283,13 +567,14 @@ def record_finding(
     run_token: str,
     finding_file: Path,
     scratch_dir: Path,
-    plugin_version: str = "0.1.0",
+    plugin_version: str | None = None,
     runner: CommandRunner = default_runner,
 ) -> dict[str, Any]:
     """Record one blocking or debt finding from a JSON file against the audited unit."""
-    skill_rel, _ = resolve_skill_target(repo, target)
+    skill_rel, _ = _resolve_target_paths(repo, target)
     commit_sha = resolve_commit(repo, commit, runner=runner)
     tool_version = resolve_spx_version(repo, runner=runner)
+    skill_ver, agent_ver = resolve_plugin_versions(repo, plugin_version=plugin_version)
     raw_finding = json.loads(finding_file.read_text(encoding="utf-8"))
     if not isinstance(raw_finding, dict):
         raise AuditRunError("finding file must contain a JSON object")
@@ -313,7 +598,9 @@ def record_finding(
             "message": str(raw_finding["message"]),
             "severity": severity,
             "producerIdentity": _producer_identity(),
-            "producerProvenance": _producer_provenance(plugin_version, tool_version),
+            "producerProvenance": _producer_provenance(
+                skill_ver, agent_ver, tool_version
+            ),
             "evidence": {
                 "observed": str(raw_finding["observed"]),
                 "expected": str(raw_finding["expected"]),
@@ -362,7 +649,7 @@ def finish_run(
     """Seal the file-scoped audit run with terminal status and return its rendered projection."""
     if status not in {"approved", "rejected"}:
         raise AuditRunError(f"unsupported terminal status {status!r}")
-    skill_rel, _ = resolve_skill_target(repo, target)
+    skill_rel, _ = _resolve_target_paths(repo, target)
     _run_checked(
         [
             "spx",
@@ -408,14 +695,191 @@ def finish_run(
     return _parse_first_json_object(rendered)
 
 
+def _parse_spx_render_metadata(
+    rendered: dict[str, Any],
+) -> tuple[str, list[str]] | None:
+    """Strictly extract (headCommit, judgedPaths) from an spx verification run render projection."""
+    events = rendered.get("events")
+    if not isinstance(events, list) or not events:
+        return None
+
+    first = events[0]
+    if not isinstance(first, dict) or first.get("type") != "sh.spx.verify.run-context":
+        return None
+    first_data = first.get("data")
+    if not isinstance(first_data, dict):
+        return None
+    head_commit = first_data.get("headCommit")
+    if not isinstance(head_commit, str) or not head_commit.strip():
+        return None
+
+    paths: set[str] = set()
+    found_scope = False
+    for event in events:
+        if not isinstance(event, dict) or event.get("type") != "sh.spx.verify.scope":
+            continue
+        data = event.get("data")
+        if not isinstance(data, dict):
+            return None
+        payload = data.get("payload")
+        if not isinstance(payload, dict):
+            return None
+        judged = payload.get("judgedPaths")
+        if not isinstance(judged, list) or not judged:
+            return None
+        for item in judged:
+            if not isinstance(item, str) or not item.strip():
+                return None
+            paths.add(item.strip())
+        found_scope = True
+
+    if not found_scope or not paths:
+        return None
+    return head_commit.strip(), sorted(paths)
+
+
+def check_carry_forward(
+    repo: Path,
+    target: str,
+    *,
+    run_token: str,
+    commit: str | None = None,
+    runner: CommandRunner = default_runner,
+) -> dict[str, Any]:
+    """Check whether a prior sealed approved audit run carries forward to commit after pre-gate passes."""
+    skill_rel, _ = _resolve_target_paths(repo, target)
+    target_commit = resolve_commit(repo, commit, runner=runner)
+    rendered_raw = _run_checked(
+        [
+            "spx",
+            "-C",
+            str(repo),
+            "verification",
+            "run",
+            "render",
+            "--verification-type",
+            "audit",
+            "--scope-type",
+            "file",
+            "--scope",
+            skill_rel,
+            "--run",
+            run_token,
+        ],
+        runner=runner,
+        cwd=repo,
+    )
+    rendered = _parse_first_json_object(rendered_raw)
+
+    sealed = rendered.get("sealed") is True
+    terminal_status = rendered.get("terminalStatus")
+    if not sealed or terminal_status != "approved":
+        return {
+            "carriedForward": False,
+            "reason": "prior_run_not_approved",
+            "priorRunToken": run_token,
+            "priorCommit": None,
+            "targetCommit": target_commit,
+            "scope": skill_rel,
+            "judgedPaths": [],
+            "changedPaths": [],
+        }
+
+    parsed = _parse_spx_render_metadata(rendered)
+    if parsed is None:
+        return {
+            "carriedForward": False,
+            "reason": "unexpected_render_shape",
+            "priorRunToken": run_token,
+            "priorCommit": None,
+            "targetCommit": target_commit,
+            "scope": skill_rel,
+            "judgedPaths": [],
+            "changedPaths": [],
+        }
+
+    prior_commit, judged_paths = parsed
+    anc = runner(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "merge-base",
+            "--is-ancestor",
+            prior_commit,
+            target_commit,
+        ],
+        cwd=repo,
+        check=False,
+    )
+    if anc.returncode != 0:
+        return {
+            "carriedForward": False,
+            "reason": "prior_commit_not_ancestor",
+            "priorRunToken": run_token,
+            "priorCommit": prior_commit,
+            "targetCommit": target_commit,
+            "scope": skill_rel,
+            "judgedPaths": judged_paths,
+            "changedPaths": [],
+        }
+
+    diff_raw = _run_checked(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "diff",
+            "--name-only",
+            prior_commit,
+            target_commit,
+            "--",
+            *judged_paths,
+        ],
+        runner=runner,
+        cwd=repo,
+    )
+    changed_paths = sorted(
+        {line.strip() for line in diff_raw.splitlines() if line.strip()}
+    )
+    return {
+        "carriedForward": len(changed_paths) == 0,
+        "priorRunToken": run_token,
+        "priorCommit": prior_commit,
+        "targetCommit": target_commit,
+        "scope": skill_rel,
+        "judgedPaths": judged_paths,
+        "changedPaths": changed_paths,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="audit_run",
-        description="Start, record, and seal file-scoped spx verification runs for /skill audit.",
+        description="Run pre-gates, carry-forward checks, and file-scoped spx verification runs for /skill audit.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_start = sub.add_parser("start", help="Start a file-scoped skill audit run.")
+    p_pregate = sub.add_parser(
+        "pre-gate",
+        help="Verify HEAD match, target cleanliness, and repo-present deterministic pre-gates.",
+    )
+    p_pregate.add_argument("--repo", type=Path, required=True, help="Repository root.")
+    p_pregate.add_argument(
+        "--path", required=True, help="Skill directory or SKILL.md path."
+    )
+    p_pregate.add_argument(
+        "--commit", default=None, help="Subject commit SHA (default HEAD; must match checked-out HEAD)."
+    )
+    p_pregate.add_argument(
+        "--base",
+        default="origin/main",
+        help="Base ref for step gate (default origin/main).",
+    )
+
+    p_start = sub.add_parser(
+        "start", help="Run pre-gates and start a file-scoped skill audit run."
+    )
     p_start.add_argument("--repo", type=Path, required=True, help="Repository root.")
     p_start.add_argument(
         "--path", required=True, help="Skill directory or SKILL.md path."
@@ -427,7 +891,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Scratch directory for JSON payload files.",
     )
     p_start.add_argument(
-        "--commit", default=None, help="Subject commit SHA (default HEAD)."
+        "--commit", default=None, help="Subject commit SHA (default HEAD; must match checked-out HEAD)."
+    )
+    p_start.add_argument(
+        "--base",
+        default="origin/main",
+        help="Base ref for step gate (default origin/main).",
     )
     p_start.add_argument(
         "--change", default=None, help="Optional owner/repo#N Change reference."
@@ -452,7 +921,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Scratch directory for JSON payload files.",
     )
     p_scope.add_argument(
-        "--plugin-version", default="0.1.0", help="Plugin version string."
+        "--plugin-version",
+        default=None,
+        help="Optional plugin version override (defaults to reading plugin.toml).",
     )
 
     p_finding = sub.add_parser(
@@ -477,7 +948,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Scratch directory for JSON payload files.",
     )
     p_finding.add_argument(
-        "--plugin-version", default="0.1.0", help="Plugin version string."
+        "--plugin-version",
+        default=None,
+        help="Optional plugin version override (defaults to reading plugin.toml).",
     )
 
     p_finish = sub.add_parser("finish", help="Seal the run and render its projection.")
@@ -491,6 +964,25 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("approved", "rejected"),
         required=True,
         help="Terminal audit verdict.",
+    )
+
+    p_carry = sub.add_parser(
+        "carry-forward",
+        help="Check whether a sealed approved prior audit run carries forward to the target commit (run after pre-gate passes).",
+    )
+    p_carry.add_argument("--repo", type=Path, required=True, help="Repository root.")
+    p_carry.add_argument(
+        "--path", required=True, help="Skill directory or SKILL.md path."
+    )
+    p_carry.add_argument(
+        "--run",
+        "--prior-run",
+        dest="run",
+        required=True,
+        help="Prior sealed run token to check.",
+    )
+    p_carry.add_argument(
+        "--commit", default=None, help="Target commit SHA (default HEAD)."
     )
     return parser
 
@@ -509,12 +1001,21 @@ def main(
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        if args.command == "start":
+        if args.command == "pre-gate":
+            output = run_pre_gate(
+                args.repo,
+                args.path,
+                commit=args.commit,
+                base=args.base,
+                runner=runner,
+            )
+        elif args.command == "start":
             output = start_run(
                 args.repo,
                 args.path,
                 scratch_dir=_resolve_scratch(args.scratch_dir),
                 commit=args.commit,
+                base=args.base,
                 change=args.change,
                 verifier=args.verifier,
                 runner=runner,
@@ -538,6 +1039,14 @@ def main(
                 finding_file=args.finding_file,
                 scratch_dir=_resolve_scratch(args.scratch_dir),
                 plugin_version=args.plugin_version,
+                runner=runner,
+            )
+        elif args.command == "carry-forward":
+            output = check_carry_forward(
+                args.repo,
+                args.path,
+                run_token=args.run,
+                commit=args.commit,
                 runner=runner,
             )
         else:

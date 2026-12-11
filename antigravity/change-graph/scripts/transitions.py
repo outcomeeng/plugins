@@ -78,13 +78,14 @@ MOVE_SPECIFIC_KEYS: Final[dict[str, frozenset[str]]] = {
     "claim": frozenset(),
     "release": frozenset({"handoff"}),
     "submit": frozenset(),
-    "advance": frozenset({"audit_run"}),
+    "advance": frozenset({"reviewed", "audited", "audit_run"}),
     "lower": frozenset({"reason"}),
     "applied": frozenset({"changeset", "audit_run"}),
     "abandoned": frozenset(),
 }
 
 _SHA_RE: Final = re.compile(r"^[0-9a-f]{40}$")
+_CHANGE_NUM_RE: Final = re.compile(r"^[1-9][0-9]*$")
 _OPERATOR_QUOTE_RE: Final = re.compile(
     r"(?:\boperator\s+(?:said|wrote|replied|asked|instructed|told)\b"
     r"|^\s*(?:User|Human|Assistant|Operator)\s*:"
@@ -92,7 +93,9 @@ _OPERATOR_QUOTE_RE: Final = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _FENCED_YAML_RE: Final = re.compile(r"^```yaml\n(?P<body>.*?)\n```\s*$", re.DOTALL)
-_DECLARATIONS_HEADING_RE: Final = re.compile(r"^##\s+Declarations\s*$", re.MULTILINE)
+_DECLARATIONS_HEADING_RE: Final = re.compile(
+    r"^##\s+(?:Frame|Declarations)\s*$", re.MULTILINE
+)
 _NEXT_H2_RE: Final = re.compile(r"^##\s+", re.MULTILINE)
 _H3_RE: Final = re.compile(r"^###\s+", re.MULTILINE)
 _NONE_LINE_RE: Final = re.compile(r"^(?:-\s*)?`?none`?(?:\b|:|\s|$)", re.IGNORECASE)
@@ -228,6 +231,8 @@ def render_transition_comment(
     handoff: Mapping[str, Any] | None = None,
     changeset: str | None = None,
     audit_run: str | None = None,
+    reviewed: str | None = None,
+    audited: str | None = None,
 ) -> str:
     """Render one fenced YAML Transition comment block carrying only allowed keys."""
     if transition not in TRANSITION_KINDS:
@@ -252,6 +257,8 @@ def render_transition_comment(
         "handoff": handoff,
         "changeset": changeset,
         "audit_run": audit_run,
+        "reviewed": reviewed,
+        "audited": audited,
     }
     for key, val in provided_extras.items():
         if val is not None and key not in allowed_extra:
@@ -259,6 +266,26 @@ def render_transition_comment(
                 "invalid_transition",
                 f"key {key!r} is not admitted on {transition!r} Transition comments",
                 detail={"transition": transition, "key": key},
+            )
+    if transition == "advance":
+        if reviewed is not None and maturity != "Sliced":
+            raise TransitionOperationError(
+                "invalid_transition",
+                "reviewed is admitted only on advance to Sliced",
+                detail={"maturity": maturity},
+            )
+        if (audited is not None or audit_run is not None) and maturity != "Applicable":
+            raise TransitionOperationError(
+                "invalid_transition",
+                "audited and audit_run are admitted only on advance to Applicable",
+                detail={"maturity": maturity},
+            )
+    for sha_key, sha_val in (("reviewed", reviewed), ("audited", audited)):
+        if sha_val is not None and not _SHA_RE.fullmatch(sha_val.strip()):
+            raise TransitionOperationError(
+                "invalid_transition",
+                f"{sha_key} must be a 40-character lowercase hexadecimal commit",
+                detail={"key": sha_key, "value": sha_val},
             )
     if transition == "applied" and changeset is not None and audit_run is not None:
         raise TransitionOperationError(
@@ -302,6 +329,10 @@ def render_transition_comment(
     if audit_run is not None:
         validate_no_operator_words(audit_run, field_name="audit_run")
         lines.append(f"audit_run: {_format_yaml_scalar(audit_run.strip())}")
+    if reviewed is not None:
+        lines.append(f"reviewed: {_format_yaml_scalar(reviewed.strip())}")
+    if audited is not None:
+        lines.append(f"audited: {_format_yaml_scalar(audited.strip())}")
     lines.append("```")
     return "\n".join(lines) + "\n"
 
@@ -409,6 +440,25 @@ def parse_and_validate_transition_comment(comment_text: str) -> dict[str, Any]:
             "invalid_comment",
             "applied Transition comment cannot carry both changeset and audit_run",
         )
+    if transition == "advance":
+        if "reviewed" in parsed and maturity != "Sliced":
+            raise TransitionOperationError(
+                "invalid_comment",
+                "reviewed is admitted only on advance to Sliced",
+            )
+        if ("audited" in parsed or "audit_run" in parsed) and maturity != "Applicable":
+            raise TransitionOperationError(
+                "invalid_comment",
+                "audited and audit_run are admitted only on advance to Applicable",
+            )
+    for sha_key in ("reviewed", "audited"):
+        if sha_key in parsed:
+            sha_val = parsed[sha_key]
+            if not isinstance(sha_val, str) or not _SHA_RE.fullmatch(sha_val):
+                raise TransitionOperationError(
+                    "invalid_comment",
+                    f"{sha_key} must be a 40-character lowercase hexadecimal commit",
+                )
     return parsed
 
 
@@ -524,6 +574,246 @@ def _require_merge_on_default_branch(
         )
 
 
+def _change_number(ref: str) -> str:
+    if "#" not in ref:
+        raise TransitionOperationError(
+            "invalid_transition",
+            f"malformed Change reference: {ref!r}",
+            detail={"ref": ref},
+        )
+    num = ref.rsplit("#", 1)[1].strip()
+    if not _CHANGE_NUM_RE.fullmatch(num):
+        raise TransitionOperationError(
+            "invalid_transition",
+            f"malformed Change number in reference: {ref!r}",
+            detail={"ref": ref},
+        )
+    return num
+
+
+def _parse_ls_remote(stdout: str) -> dict[str, str]:
+    refs: dict[str, str] = {}
+    for line in stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            refs[parts[1].strip()] = parts[0].strip()
+    return refs
+
+
+def _list_origin_change_refs(
+    num: str,
+    *,
+    runner: CommandRunner,
+    repo: Path | None,
+) -> dict[str, str]:
+    proc = runner(
+        [
+            "git",
+            "ls-remote",
+            "origin",
+            f"refs/heads/change/{num}",
+            f"refs/changes/{num}/*",
+        ],
+        cwd=repo,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise TransitionOperationError(
+            "binding_read_failed",
+            f"listing origin refs for change/{num} failed: {detail}",
+            detail={"change_number": num},
+        )
+    return _parse_ls_remote(proc.stdout)
+
+
+def _origin_ref_sha(
+    ref_name: str,
+    *,
+    runner: CommandRunner,
+    repo: Path | None,
+) -> str | None:
+    proc = runner(
+        ["git", "ls-remote", "origin", ref_name],
+        cwd=repo,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return _parse_ls_remote(proc.stdout).get(ref_name)
+
+
+def _next_binding_index(
+    existing_refs: Mapping[str, str],
+    *,
+    num: str,
+    kind: str,
+) -> int:
+    prefix = f"refs/changes/{num}/{kind}/"
+    highest = 0
+    for ref_name in existing_refs:
+        if not ref_name.startswith(prefix):
+            continue
+        suffix = ref_name[len(prefix) :]
+        if suffix.isdigit():
+            val = int(suffix)
+            if val > highest:
+                highest = val
+    return highest + 1
+
+
+def _push_immutable_binding(
+    ref: str,
+    *,
+    num: str,
+    kind: str,
+    sha: str,
+    existing_refs: Mapping[str, str],
+    runner: CommandRunner,
+    repo: Path | None,
+) -> str:
+    """Push one immutable binding ref under refs/changes/<N>/<kind>/<k> without force or delete."""
+    clean_sha = sha.strip()
+    if not _SHA_RE.fullmatch(clean_sha):
+        raise TransitionOperationError(
+            "invalid_transition",
+            f"binding commit must be a 40-character lowercase hexadecimal SHA, got {sha!r}",
+            detail={"ref": ref, "sha": sha},
+        )
+    next_k = _next_binding_index(existing_refs, num=num, kind=kind)
+    target_ref = f"refs/changes/{num}/{kind}/{next_k}"
+    if target_ref in existing_refs or (
+        _origin_ref_sha(target_ref, runner=runner, repo=repo) is not None
+    ):
+        raise TransitionOperationError(
+            "binding_exists",
+            f"binding ref {target_ref} already exists on origin",
+            detail={"ref": ref, "binding_ref": target_ref},
+        )
+    push_cmd = ["git", "push", "origin", f"{clean_sha}:{target_ref}"]
+    proc = runner(push_cmd, cwd=repo, check=False)
+    if proc.returncode != 0:
+        combined = f"{proc.stderr}\n{proc.stdout}".strip()
+        if (
+            "already exists" in combined.lower()
+            or _origin_ref_sha(target_ref, runner=runner, repo=repo) is not None
+        ):
+            raise TransitionOperationError(
+                "binding_exists",
+                f"binding ref {target_ref} already exists on origin",
+                detail={"ref": ref, "binding_ref": target_ref},
+            )
+        raise TransitionOperationError(
+            "binding_push_failed",
+            f"pushing {clean_sha} to {target_ref} failed: {combined}",
+            detail={"ref": ref, "binding_ref": target_ref, "sha": clean_sha},
+        )
+    return target_ref
+
+
+def read_bindings(
+    store: ChangeStore,
+    ref: str,
+    *,
+    runner: CommandRunner = default_runner,
+    repo: Path | None = None,
+) -> dict[str, Any]:
+    """Verify every logged reviewed/audited binding against origin and return current-cycle bindings."""
+    loaded = store.read_record(ref, include_history=False, include_transitions=True)
+    record: dict[str, Any] = dict(loaded["record"])
+    transitions: list[dict[str, Any]] = [
+        dict(item) for item in loaded.get("transitions", []) if isinstance(item, Mapping)
+    ]
+    num = _change_number(ref)
+    origin_refs = _list_origin_change_refs(num, runner=runner, repo=repo)
+
+    reviewed_k = 0
+    audited_k = 0
+    current_reviewed: str | None = None
+    current_audited: str | None = None
+
+    for entry in transitions:
+        if entry.get("transition") == "lower" and entry.get("maturity") == "Proposed":
+            current_reviewed = None
+            current_audited = None
+        rev_val = entry.get("reviewed")
+        if isinstance(rev_val, str) and rev_val.strip():
+            reviewed_k += 1
+            expected = rev_val.strip()
+            binding_ref = f"refs/changes/{num}/reviewed/{reviewed_k}"
+            actual = origin_refs.get(binding_ref)
+            if actual is None:
+                raise TransitionOperationError(
+                    "binding_missing",
+                    f"{binding_ref} is missing on origin",
+                    detail={"ref": ref, "binding_ref": binding_ref, "expected": expected},
+                )
+            if actual != expected:
+                raise TransitionOperationError(
+                    "binding_moved",
+                    f"{binding_ref} points to {actual}, expected {expected}",
+                    detail={
+                        "ref": ref,
+                        "binding_ref": binding_ref,
+                        "expected": expected,
+                        "actual": actual,
+                    },
+                )
+            current_reviewed = expected
+        aud_val = entry.get("audited")
+        if isinstance(aud_val, str) and aud_val.strip():
+            audited_k += 1
+            expected = aud_val.strip()
+            binding_ref = f"refs/changes/{num}/audited/{audited_k}"
+            actual = origin_refs.get(binding_ref)
+            if actual is None:
+                raise TransitionOperationError(
+                    "binding_missing",
+                    f"{binding_ref} is missing on origin",
+                    detail={"ref": ref, "binding_ref": binding_ref, "expected": expected},
+                )
+            if actual != expected:
+                raise TransitionOperationError(
+                    "binding_moved",
+                    f"{binding_ref} points to {actual}, expected {expected}",
+                    detail={
+                        "ref": ref,
+                        "binding_ref": binding_ref,
+                        "expected": expected,
+                        "actual": actual,
+                    },
+                )
+            current_audited = expected
+
+    if str(record.get("maturity")) == "Applicable" and current_audited is not None:
+        branch_full = f"refs/heads/change/{num}"
+        branch_short = f"change/{num}"
+        branch_sha = origin_refs.get(branch_full)
+        if branch_sha is None:
+            raise TransitionOperationError(
+                "binding_missing",
+                f"{branch_short} is missing on origin",
+                detail={"ref": ref, "binding_ref": branch_short, "expected": current_audited},
+            )
+        if branch_sha != current_audited:
+            raise TransitionOperationError(
+                "binding_moved",
+                f"{branch_short} points to {branch_sha}, expected {current_audited}",
+                detail={
+                    "ref": ref,
+                    "binding_ref": branch_short,
+                    "expected": current_audited,
+                    "actual": branch_sha,
+                },
+            )
+
+    return {
+        "ref": ref,
+        "reviewed": current_reviewed,
+        "audited": current_audited,
+    }
+
+
 def apply_transition(
     store: ChangeStore,
     ref: str,
@@ -539,6 +829,8 @@ def apply_transition(
     handoff: Mapping[str, Any] | None = None,
     changeset: str | None = None,
     audit_run: str | None = None,
+    reviewed: str | None = None,
+    audited: str | None = None,
     default_branch_head: str | None = None,
     audited_revision: str | None = None,
     extra_keys: Mapping[str, Any] | None = None,
@@ -575,6 +867,8 @@ def apply_transition(
     effective_handoff: dict[str, Any] | None = None
     effective_changeset: str | None = None
     effective_audit_run: str | None = None
+    effective_reviewed: str | None = None
+    effective_audited: str | None = None
 
     holder = record.get("holder")
     caller_holds = _is_holder(holder, position=position, session=session)
@@ -630,6 +924,12 @@ def apply_transition(
                 f"Parent Change {ref} never reaches Applicable",
                 detail={"ref": ref, "children": [c["ref"] for c in children]},
             )
+        if is_parent and (reviewed is not None or audited is not None):
+            raise TransitionOperationError(
+                "parent_binds_nothing",
+                f"Parent Change {ref} binds no branch head",
+                detail={"ref": ref},
+            )
         if tgt_idx >= MATURITIES.index("Framed"):
             missing_priority = [
                 key
@@ -642,11 +942,64 @@ def apply_transition(
                     f"advance to {target_maturity} requires priority, primary_value, and investment; missing: {', '.join(missing_priority)}",
                     detail={"missing": missing_priority},
                 )
-        if target_maturity == "Applicable":
+        if target_maturity == "Framed":
+            if reviewed is not None or audited is not None or audit_run is not None:
+                raise TransitionOperationError(
+                    "invalid_transition",
+                    "advance to Framed carries no reviewed, audited, or audit_run key",
+                )
+        elif target_maturity == "Sliced":
+            if audited is not None or audit_run is not None:
+                raise TransitionOperationError(
+                    "invalid_transition",
+                    "advance to Sliced carries no audited or audit_run key",
+                )
+            if not is_parent:
+                if not reviewed or not reviewed.strip():
+                    raise TransitionOperationError(
+                        "missing_reviewed",
+                        "advance of a Leaf to Sliced requires reviewed commit SHA",
+                        detail={"ref": ref},
+                    )
+                effective_reviewed = reviewed.strip()
+                if not _SHA_RE.fullmatch(effective_reviewed):
+                    raise TransitionOperationError(
+                        "invalid_transition",
+                        f"reviewed must be a 40-character lowercase hexadecimal commit, got {reviewed!r}",
+                        detail={"ref": ref, "reviewed": reviewed},
+                    )
+                num = _change_number(ref)
+                origin_refs = _list_origin_change_refs(num, runner=runner, repo=repo)
+                branch_tip = origin_refs.get(f"refs/heads/change/{num}")
+                if branch_tip != effective_reviewed:
+                    raise TransitionOperationError(
+                        "reviewed_not_tip",
+                        f"reviewed commit {effective_reviewed} is not the tip of change/{num} on origin",
+                        detail={
+                            "ref": ref,
+                            "reviewed": effective_reviewed,
+                            "branch_tip": branch_tip,
+                        },
+                    )
+                _push_immutable_binding(
+                    ref,
+                    num=num,
+                    kind="reviewed",
+                    sha=effective_reviewed,
+                    existing_refs=origin_refs,
+                    runner=runner,
+                    repo=repo,
+                )
+        elif target_maturity == "Applicable":
             if cur_maturity != "Sliced":
                 raise TransitionOperationError(
                     "invalid_transition",
                     f"advance to Applicable requires current Maturity Sliced, got {cur_maturity!r}",
+                )
+            if reviewed is not None:
+                raise TransitionOperationError(
+                    "invalid_transition",
+                    "advance to Applicable carries no reviewed key",
                 )
             if not audit_run or not audit_run.strip():
                 raise TransitionOperationError(
@@ -657,6 +1010,41 @@ def apply_transition(
             effective_audit_run = audit_run.strip()
             _require_approved_audit(
                 ref, effective_audit_run, runner=runner, repo=repo
+            )
+            if not audited or not audited.strip():
+                raise TransitionOperationError(
+                    "missing_audited",
+                    "advance of a Leaf to Applicable requires audited commit SHA",
+                    detail={"ref": ref},
+                )
+            effective_audited = audited.strip()
+            if not _SHA_RE.fullmatch(effective_audited):
+                raise TransitionOperationError(
+                    "invalid_transition",
+                    f"audited must be a 40-character lowercase hexadecimal commit, got {audited!r}",
+                    detail={"ref": ref, "audited": audited},
+                )
+            num = _change_number(ref)
+            origin_refs = _list_origin_change_refs(num, runner=runner, repo=repo)
+            branch_tip = origin_refs.get(f"refs/heads/change/{num}")
+            if branch_tip != effective_audited:
+                raise TransitionOperationError(
+                    "audited_not_tip",
+                    f"audited commit {effective_audited} is not the tip of change/{num} on origin",
+                    detail={
+                        "ref": ref,
+                        "audited": effective_audited,
+                        "branch_tip": branch_tip,
+                    },
+                )
+            _push_immutable_binding(
+                ref,
+                num=num,
+                kind="audited",
+                sha=effective_audited,
+                existing_refs=origin_refs,
+                runner=runner,
+                repo=repo,
             )
         effective_maturity = target_maturity
     elif transition == "lower":
@@ -678,6 +1066,20 @@ def apply_transition(
                 "lower Transition requires a non-empty reason",
             )
         validate_no_operator_words(reason, field_name="reason")
+        if target_maturity == "Proposed":
+            num = _change_number(ref)
+            origin_refs = _list_origin_change_refs(num, runner=runner, repo=repo)
+            branch_tip = origin_refs.get(f"refs/heads/change/{num}")
+            if branch_tip is not None:
+                _push_immutable_binding(
+                    ref,
+                    num=num,
+                    kind="kept",
+                    sha=branch_tip,
+                    existing_refs=origin_refs,
+                    runner=runner,
+                    repo=repo,
+                )
         effective_maturity = target_maturity
         effective_reason = reason.strip()
     elif transition == "applied":
@@ -744,7 +1146,19 @@ def apply_transition(
                 ref, effective_changeset, runner=runner, repo=repo
             )
     elif transition == "abandoned":
-        pass
+        num = _change_number(ref)
+        origin_refs = _list_origin_change_refs(num, runner=runner, repo=repo)
+        branch_tip = origin_refs.get(f"refs/heads/change/{num}")
+        if branch_tip is not None:
+            _push_immutable_binding(
+                ref,
+                num=num,
+                kind="kept",
+                sha=branch_tip,
+                existing_refs=origin_refs,
+                runner=runner,
+                repo=repo,
+            )
 
     comment_yaml = render_transition_comment(
         transition,
@@ -758,6 +1172,8 @@ def apply_transition(
         handoff=effective_handoff,
         changeset=effective_changeset,
         audit_run=effective_audit_run,
+        reviewed=effective_reviewed,
+        audited=effective_audited,
     )
     parse_and_validate_transition_comment(comment_yaml)
 
@@ -774,6 +1190,8 @@ def apply_transition(
         handoff=effective_handoff,
         changeset=effective_changeset,
         audit_run=effective_audit_run,
+        reviewed=effective_reviewed,
+        audited=effective_audited,
     )
     return {
         "record": written["record"],
@@ -883,6 +1301,11 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_provenance(p_advance)
     p_advance.add_argument("--to", dest="target_maturity", required=True)
     p_advance.add_argument("--audit-run", default=None)
+    p_advance.add_argument("--reviewed", default=None)
+    p_advance.add_argument("--audited", default=None)
+
+    p_bindings = sub.add_parser("bindings")
+    _add_common(p_bindings)
 
     p_lower = sub.add_parser("lower")
     _add_common(p_lower)
@@ -933,6 +1356,13 @@ def main(
                 primary_value=args.primary_value,
                 investment=args.investment,
             )
+        elif cmd == "bindings":
+            result = read_bindings(
+                active_store,
+                args.ref,
+                runner=runner,
+                repo=args.repo,
+            )
         else:
             handoff_data = (
                 _read_json_file(args.handoff_file) if cmd == "release" else None
@@ -956,6 +1386,8 @@ def main(
                 handoff=handoff_data,
                 changeset=getattr(args, "changeset", None),
                 audit_run=getattr(args, "audit_run", None),
+                reviewed=getattr(args, "reviewed", None),
+                audited=getattr(args, "audited", None),
                 default_branch_head=getattr(args, "default_branch_head", None),
                 audited_revision=getattr(args, "audited_revision", None),
                 runner=runner,

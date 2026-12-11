@@ -58,9 +58,17 @@ Apply when the skill bundles scripts under `scripts/`:
 - `bounded-reads`: No script reads a paginated GitHub listing without a page bound written in its source, or drops the partial marker when a read reaches that bound.
 - `payload-files`: No skill or shipped script passes multi-line text, code spans, quotes, shell metacharacters, or JSON to an external command inline, through a heredoc, or through a pipe; payloads are written to files in the harness scratch directory and passed by path.
 
+## Skill verification
+
+- `live-agent-probe`: Only a live agent session built locally from the skill's own worktree through pinned `plugin-build` — with no other worktree and no published marketplace or repository taking part — verifies a skill of the skill kind; the live run executes at least three scenarios in disposable agent homes, checks that each `spx` call the skill makes does what the skill calls it for on the `spx` version the repository pins beyond the command existing, and retains the session transcripts as the Probe's artifact.
+- `baseline-before-write`: Before every new skill and every skill edit, at least three scenarios run live without the skill or the edit to record the failure, then run live again with the skill or the edit, with both baseline and post-change session transcripts retained.
+- `no-unjustified-skill`: A skill or skill edit whose live baseline across those scenarios shows no failure is never written.
+- `no-fixture-only-skill-check`: The repository never holds a skill test that does not run the skill in a live agent session, except a syntax or form check; deterministic compliance tests of bundled Python scripts verify those scripts, remain alongside syntax, form, and hook checks, and never count as skill verification.
+
 ## Verdict rules
 
 - Reject a `SKILL.md` that names a methodology chapter path under `no-chapter-shipped`.
 - Reject a `SKILL.md` that lacks a command table under `one-command-table`.
+- Reject a skill accompanied by a fixture-only skill test under `no-fixture-only-skill-check`.
 - Reject any other breached rule above with one blocking finding per breached rule slug.
 - Approve a compliant `SKILL.md` and skill bundle with `approved` and zero findings.

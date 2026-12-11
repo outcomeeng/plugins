@@ -1588,6 +1588,269 @@ def review_coherence(
     }
 
 
+def _close_audit_child_kind(rel_path: str) -> tuple[str, str]:
+    name = Path(rel_path).name
+    if name.endswith(".adr.md"):
+        return "spec", "adr"
+    if name.endswith(".pdr.md"):
+        return "spec", "pdr"
+    if name.endswith(".spec.md"):
+        return "spec", "spec"
+    return "coordination", "change"
+
+
+def audit_close(
+    repo: Path,
+    *,
+    change_number: int,
+    base_commit: str,
+    audited_sha: str,
+    commit: str,
+    truth_branch: str | None = None,
+    audited_ref: str | None = None,
+    mechanical_repairs: Sequence[Mapping[str, str]] = (),
+    scratch_dir: Path | None = None,
+    runner: CommandRunner = default_runner,
+    change_ref: str | None = None,
+) -> dict[str, Any]:
+    """Read every declared file at close, verify audited bindings, and seal one Audit run."""
+    apply_mod = _load_sibling("apply")
+    try:
+        base_sha = git_run(["rev-parse", f"{base_commit}^{{commit}}"], repo=repo, runner=runner).strip()
+        commit_sha = git_run(["rev-parse", f"{commit}^{{commit}}"], repo=repo, runner=runner).strip()
+    except RuntimeCommandError as exc:
+        raise VerificationError("invalid_commit", str(exc)) from exc
+
+    resolved_truth = (
+        truth_branch.strip()
+        if truth_branch and truth_branch.strip()
+        else f"change/{change_number}"
+    )
+    resolved_audited_ref = (
+        audited_ref.strip()
+        if audited_ref and audited_ref.strip()
+        else apply_mod._latest_binding_ref(
+            repo, change_number, "audited", runner=runner
+        )
+    )
+    logged_sha, binding_err = apply_mod._verify_audited_binding(
+        repo,
+        change_number=change_number,
+        audited_sha=audited_sha,
+        truth_branch=resolved_truth,
+        audited_ref=resolved_audited_ref,
+        runner=runner,
+    )
+
+    declared_files: tuple[str, ...] = ()
+    if logged_sha is not None:
+        _, _, _, _, all_declared = apply_mod._parse_name_status(
+            repo, f"{base_sha}..{logged_sha}", runner=runner
+        )
+        declared_files = tuple(sorted(all_declared))
+
+    repair_objects = tuple(
+        apply_mod.RepairFinding(
+            path=str(item["path"]),
+            kind=str(item["kind"]),
+            old_text=str(item["old_text"]),
+            new_text=str(item["new_text"]),
+            summary=str(item.get("summary", "")),
+        )
+        for item in mechanical_repairs
+    )
+    repairs_by_path: dict[str, list[Any]] = {}
+    for rep in repair_objects:
+        norm = Path(rep.path).as_posix()
+        repairs_by_path.setdefault(norm, []).append(rep)
+
+    canonical_scope = f"{base_sha}..{commit_sha}"
+
+    def _run_in(work_dir: Path) -> dict[str, Any]:
+        driver = VerificationRunDriver(
+            repo=repo,
+            verification_type="audit",
+            scope_type="changeset",
+            scope=canonical_scope,
+            scratch_dir=work_dir,
+            runner=runner,
+            change_ref=change_ref,
+            verifier_id=f"agent:{VERIFIER_AGENT}",
+        )
+        driver.start(
+            {
+                "changeNumber": change_number,
+                "base": base_sha,
+                "commit": commit_sha,
+                "auditedSha": audited_sha,
+                "truthBranch": resolved_truth,
+                "auditedRef": resolved_audited_ref,
+                "declaredFiles": list(declared_files),
+                "auditKind": "change",
+            }
+        )
+        root_unit = f"close:change/{change_number}@{commit_sha}"
+        driver.add_scope(
+            _audit_scope_payload(
+                unit_id=root_unit,
+                subject=resolved_truth,
+                audit_class="coordination",
+                audit_kind="change",
+                partition=resolved_truth,
+                concern="close-audit",
+                judged_paths=list(declared_files) if declared_files else None,
+            ),
+            unit_label=root_unit,
+            idempotency_key=f"close-root-{change_number}-{commit_sha}",
+        )
+
+        read_files: list[str] = []
+
+        if binding_err is not None or logged_sha is None:
+            driver.add_finding(
+                _audit_finding_payload(
+                    AuditFindingInput(
+                        unit_id=root_unit,
+                        rule="binding_sha_mismatch",
+                        location=resolved_audited_ref,
+                        message=binding_err or "audited binding check failed",
+                        observed=binding_err or "binding mismatch",
+                        expected=(
+                            f"{resolved_audited_ref} and {resolved_truth} match logged {audited_sha}"
+                        ),
+                        severity="blocking",
+                    )
+                ),
+                idempotency_key=f"close-binding-mismatch-{change_number}-{commit_sha}",
+            )
+            sealed = driver.finish("rejected")
+            return {
+                **sealed.to_dict(),
+                "changeNumber": change_number,
+                "auditedSha": audited_sha,
+                "truthBranch": resolved_truth,
+                "auditedRef": resolved_audited_ref,
+                "declaredFiles": list(declared_files),
+                "readFiles": read_files,
+            }
+
+        for idx, rel_path in enumerate(declared_files, start=1):
+            audited_text = _git_show_optional(repo, logged_sha, rel_path, runner=runner)
+            target_text = _git_show_optional(repo, commit_sha, rel_path, runner=runner)
+            if target_text is not None:
+                read_files.append(rel_path)
+
+            child_class, child_kind = _close_audit_child_kind(rel_path)
+            child_unit = f"close-file:{rel_path}@{commit_sha}"
+            driver.add_scope(
+                _audit_scope_payload(
+                    unit_id=child_unit,
+                    parent_unit_id=root_unit,
+                    subject=rel_path,
+                    audit_class=child_class,
+                    audit_kind=child_kind,
+                    partition=rel_path,
+                    concern="declared-file",
+                    judged_paths=[rel_path] if target_text is not None else None,
+                ),
+                unit_label=child_unit,
+                idempotency_key=f"close-file-{idx}-{commit_sha}",
+            )
+
+            if audited_text == target_text:
+                continue
+
+            if apply_mod._DECISION_RECORD_RE.search(rel_path) is not None:
+                driver.add_finding(
+                    _audit_finding_payload(
+                        AuditFindingInput(
+                            unit_id=child_unit,
+                            rule="decision_record_modified",
+                            location=rel_path,
+                            message=(
+                                f"declared Decision Record {rel_path!r} differs from audited head {logged_sha}"
+                            ),
+                            observed=f"Decision Record {rel_path!r} modified at {commit_sha}",
+                            expected=f"Decision Record {rel_path!r} byte-identical to audited head {logged_sha}",
+                            severity="blocking",
+                        )
+                    ),
+                    idempotency_key=f"close-finding-{idx}-{commit_sha}",
+                )
+                continue
+
+            if audited_text is None or target_text is None:
+                driver.add_finding(
+                    _audit_finding_payload(
+                        AuditFindingInput(
+                            unit_id=child_unit,
+                            rule="declared_file_modified",
+                            location=rel_path,
+                            message=(
+                                f"declared file {rel_path!r} presence differs between audited head {logged_sha} and {commit_sha}"
+                            ),
+                            observed="present" if target_text is not None else "absent",
+                            expected="present" if audited_text is not None else "absent",
+                            severity="blocking",
+                        )
+                    ),
+                    idempotency_key=f"close-finding-{idx}-{commit_sha}",
+                )
+                continue
+
+            repaired_text = audited_text
+            for rep in repairs_by_path.get(rel_path, ()):
+                if (
+                    rep.kind in apply_mod.MECHANICAL_REPAIR_KINDS
+                    and rep.old_text in repaired_text
+                ):
+                    repaired_text = repaired_text.replace(
+                        rep.old_text, rep.new_text, 1
+                    )
+
+            if repaired_text == target_text:
+                continue
+            if rel_path.endswith(".spec.md") and apply_mod._is_slug_link_only_text_diff(
+                repaired_text, target_text
+            ):
+                continue
+
+            driver.add_finding(
+                _audit_finding_payload(
+                    AuditFindingInput(
+                        unit_id=child_unit,
+                        rule="declared_file_modified",
+                        location=rel_path,
+                        message=(
+                            f"declared file {rel_path!r} differs from audited head {logged_sha} "
+                            "beyond slug links and recorded Mechanical Repairs"
+                        ),
+                        observed=f"unauthorized diff in {rel_path!r} at {commit_sha}",
+                        expected=f"only slug links and recorded Mechanical Repairs against {logged_sha}",
+                        severity="blocking",
+                    )
+                ),
+                idempotency_key=f"close-finding-{idx}-{commit_sha}",
+            )
+
+        terminal = "approved" if driver.findings_count == 0 else "rejected"
+        sealed = driver.finish(terminal)
+        return {
+            **sealed.to_dict(),
+            "changeNumber": change_number,
+            "auditedSha": logged_sha,
+            "truthBranch": resolved_truth,
+            "auditedRef": resolved_audited_ref,
+            "declaredFiles": list(declared_files),
+            "readFiles": read_files,
+        }
+
+    if scratch_dir is not None:
+        return _run_in(scratch_dir)
+    with tempfile.TemporaryDirectory(prefix="pg-audit-close-") as tmp:
+        return _run_in(Path(tmp))
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -1622,6 +1885,21 @@ def main(
         p.add_argument("--commit", required=True)
         p.add_argument("--scratch-dir", type=Path, default=None)
         p.add_argument("--change", default=None)
+
+    p_close = aud_sub.add_parser(
+        "close",
+        help="Read every declared file at close, verify audited bindings, and seal one Audit run.",
+    )
+    p_close.add_argument("--repo", type=Path, required=True)
+    p_close.add_argument("--change", dest="change_number", type=int, required=True)
+    p_close.add_argument("--base", dest="base_commit", required=True)
+    p_close.add_argument("--audited-sha", required=True)
+    p_close.add_argument("--commit", required=True)
+    p_close.add_argument("--truth-branch", default=None)
+    p_close.add_argument("--audited-ref", default=None)
+    p_close.add_argument("--repairs-file", type=Path, default=None)
+    p_close.add_argument("--scratch-dir", type=Path, default=None)
+    p_close.add_argument("--change-ref", default=None)
 
     rev = sub.add_parser("review", help="Run Changeset Review and coherence workflows.")
     rev_sub = rev.add_subparsers(dest="verb", required=True)
@@ -1682,13 +1960,32 @@ def main(
                     change_ref=args.change,
                     runner=runner,
                 )
-            else:
+            elif args.verb == "decision":
                 res = audit_decision(
                     args.repo,
                     args.target,
                     commit=args.commit,
                     scratch_dir=args.scratch_dir,
                     change_ref=args.change,
+                    runner=runner,
+                )
+            else:
+                repairs_list: list[Mapping[str, str]] = []
+                if args.repairs_file is not None:
+                    raw_rep = json.loads(args.repairs_file.read_text(encoding="utf-8"))
+                    if isinstance(raw_rep, list):
+                        repairs_list = [r for r in raw_rep if isinstance(r, Mapping)]
+                res = audit_close(
+                    args.repo,
+                    change_number=args.change_number,
+                    base_commit=args.base_commit,
+                    audited_sha=args.audited_sha,
+                    commit=args.commit,
+                    truth_branch=args.truth_branch,
+                    audited_ref=args.audited_ref,
+                    mechanical_repairs=repairs_list,
+                    scratch_dir=args.scratch_dir,
+                    change_ref=args.change_ref,
                     runner=runner,
                 )
             print(json.dumps(res, indent=2, sort_keys=True))

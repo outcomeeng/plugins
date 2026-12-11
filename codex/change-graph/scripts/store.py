@@ -101,6 +101,7 @@ RECORD_METADATA_KEYS: Final[tuple[str, ...]] = (
 )
 
 CHANGE_REF_RE: Final = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*$")
+COMMIT_SHA_RE: Final = re.compile(r"^[0-9a-f]{40}$")
 REPO_SLUG_RE: Final = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _BULLET_KV_RE: Final = re.compile(r"^\s*-\s*([^:]+):\s*(.+?)\s*$")
 
@@ -234,6 +235,8 @@ class ChangeStore(Protocol):
         handoff: Mapping[str, Any] | None = None,
         changeset: str | None = None,
         audit_run: str | None = None,
+        reviewed: str | None = None,
+        audited: str | None = None,
     ) -> dict[str, Any]: ...
 
     def write_handoff(
@@ -683,6 +686,8 @@ class RecordingChangeStore:
         handoff: Mapping[str, Any] | None = None,
         changeset: str | None = None,
         audit_run: str | None = None,
+        reviewed: str | None = None,
+        audited: str | None = None,
     ) -> dict[str, Any]:
         if ref not in self._records:
             raise ChangeStoreError(
@@ -700,6 +705,12 @@ class RecordingChangeStore:
                 "invalid_state",
                 f"unsupported maturity: {maturity!r}",
             )
+        for commit_key, commit_val in (("reviewed", reviewed), ("audited", audited)):
+            if commit_val is not None and not COMMIT_SHA_RE.fullmatch(commit_val):
+                raise ChangeStoreError(
+                    "invalid_state",
+                    f"{commit_key} must be a 40-hex commit SHA, got {commit_val!r}",
+                )
 
         updated = copy.deepcopy(self._records[ref])
         if transition == "claim":
@@ -745,6 +756,8 @@ class RecordingChangeStore:
             "handoff": copy.deepcopy(dict(handoff)) if handoff is not None else None,
             "changeset": changeset,
             "audit_run": audit_run,
+            "reviewed": reviewed,
+            "audited": audited,
         }
         self._transitions[ref].append(entry)
 
@@ -761,6 +774,8 @@ class RecordingChangeStore:
             "handoff": copy.deepcopy(dict(handoff)) if handoff is not None else None,
             "changeset": changeset,
             "audit_run": audit_run,
+            "reviewed": reviewed,
+            "audited": audited,
         }
         output_payload = {
             "record": copy.deepcopy(updated),

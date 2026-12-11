@@ -369,6 +369,8 @@ def _extract_transition_comments(
             "handoff": dict(handoff_val) if isinstance(handoff_val, Mapping) else None,
             "changeset": parsed.get("changeset"),
             "audit_run": parsed.get("audit_run"),
+            "reviewed": parsed.get("reviewed"),
+            "audited": parsed.get("audited"),
         }
         transitions.append(entry)
     return transitions
@@ -1356,6 +1358,8 @@ class GitHubChangeStore:
         handoff: Mapping[str, Any] | None = None,
         changeset: str | None = None,
         audit_run: str | None = None,
+        reviewed: str | None = None,
+        audited: str | None = None,
     ) -> dict[str, Any]:
         _, _, issue_number = _parse_change_ref(ref, self.repository)
         if transition not in TRANSITION_KINDS:
@@ -1397,6 +1401,8 @@ class GitHubChangeStore:
                 "handoff": dict(handoff) if handoff is not None else None,
                 "changeset": changeset,
                 "audit_run": audit_run,
+                "reviewed": reviewed,
+                "audited": audited,
             }
             comment_file = write_payload_file(
                 scratch_dir,

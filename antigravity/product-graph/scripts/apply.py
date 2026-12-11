@@ -63,6 +63,24 @@ _OPERATOR_WORD_RE = re.compile(
 )
 
 _DECISION_RECORD_RE = re.compile(r"(?:^|/)\d+-[a-z0-9-]+[.](?:adr|pdr)[.]md$")
+_TREE_ROOT_NAME = "spx"
+_NODE_KIND_ORDER: dict[str, int] = {
+    "product": 0,
+    "substrate": 1,
+    "capability": 2,
+    "domain": 3,
+    "interface": 4,
+    "surface": 5,
+    "variant": 6,
+}
+_TRUTH_BRANCH_RE = re.compile(r"^change/[1-9][0-9]*(?:-[1-9][0-9]*)?$")
+_NODE_SEG_RE = re.compile(
+    r"^([1-9][0-9](?:[.][0-9]{2})*)-([a-z][a-z0-9]*(?:-[a-z0-9]+)*)[.]([a-z]+)$"
+)
+_INDEX_PREFIX_RE = re.compile(r"^([1-9][0-9](?:[.][0-9]{2})*)-")
+_MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)\s]+)\)")
+_CODE_SPAN_RE = re.compile(r"`([^`]+)`")
+_CHANGE_NUM_RE = re.compile(r"#?([1-9][0-9]*)$")
 _PRODUCT_PART_MARKER = "\n## This repository\n"
 _UNSAFE_INLINE_CHARS = ("\n", "\r", "`", "'", '"', "$", ";", "|", "&", "<", ">")
 _FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -76,10 +94,43 @@ _VIEW_JOB_LINK_RE = re.compile(
     r"\[View job\]\(https://github\.com/([^/\s]+)/([^/\s]+)/actions/runs/(\d+)(?:/[^)\s]*)?\)"
 )
 _STAND_IN_APP_LOGINS: frozenset[str] = frozenset({"claude", "claude[bot]"})
+_PLAIN_SLUG_LINE_RE = re.compile(r"^- ([a-z][a-z0-9]*(?:-[a-z0-9]*)*):(.*)$")
+_LINKED_SLUG_LINE_RE = re.compile(
+    r"^- \[([a-z][a-z0-9]*(?:-[a-z0-9]*)*)\]\(((?:tests|evals|probes)/[^)\s]+)\):(.*)$"
+)
+_PLAIN_SUBSECTION_RE = re.compile(
+    r"^(#{2,6}\s+(?:Test\.Mapping|Evaluate):\s+)([a-z][a-z0-9]*(?:-[a-z0-9]*)*)\s*$"
+)
+_LINKED_SUBSECTION_RE = re.compile(
+    r"^(#{2,6}\s+(?:Test\.Mapping|Evaluate):\s+)\[([a-z][a-z0-9]*(?:-[a-z0-9]*)*)\]\(((?:tests|evals)/[^)\s]+)\)\s*$"
+)
+_AUDIT_HEADING_RE = re.compile(r"^#{2,6}\s+Audit(?:\s*:.*)?$")
+_ANY_HEADING_RE = re.compile(r"^#{2,6}\s+")
 
 
 class ApplyError(RuntimeError):
     """Raised when an Application or integration invariant fails."""
+
+    def __init__(self, message: str, *, code: str = "apply_error") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _current_branch(repo: Path, *, runner: CommandRunner) -> str | None:
+    proc = _git(["symbolic-ref", "--quiet", "--short", "HEAD"], repo=repo, runner=runner)
+    if proc.returncode != 0:
+        return None
+    name = proc.stdout.strip()
+    return name or None
+
+
+def _refuse_truth_branch(repo: Path, *, runner: CommandRunner, action: str) -> None:
+    branch = _current_branch(repo, runner=runner)
+    if branch is not None and _TRUTH_BRANCH_RE.match(branch):
+        raise ApplyError(
+            f"{action} refuses truth branch {branch!r}; never commit on a truth branch",
+            code="truth_branch_forbidden",
+        )
 
 
 def invoke_command(
@@ -407,6 +458,7 @@ def commit_atomic(
     runner: CommandRunner = default_runner,
 ) -> CommitResult:
     """Stage explicit paths for one concern and commit via scratch message file."""
+    _refuse_truth_branch(repo, runner=runner, action="commit_atomic")
     if no_verify:
         raise ApplyError("bypassing commit hooks with --no-verify is forbidden")
     cleaned_paths = tuple(p.strip() for p in paths if p.strip())
@@ -835,6 +887,42 @@ class VerificationReadinessInput:
 
 
 @dataclass(frozen=True)
+class DeclaredFilesGateInput:
+    """Change bindings and recorded Mechanical Repairs verified by the declared-files gate."""
+
+    change_number: int
+    base_commit: str
+    audited_sha: str
+    truth_branch: str | None = None
+    audited_ref: str | None = None
+    mechanical_repairs: tuple[RepairFinding, ...] = ()
+
+
+@dataclass(frozen=True)
+class DeclaredFilesGateResult:
+    """Outcome of checking every declared file against the verified audited ref."""
+
+    status: str  # "passed" | "failed"
+    code: str | None
+    findings: tuple[str, ...]
+    declared_files: tuple[str, ...]
+    truth_branch: str
+    audited_ref: str
+    audited_sha: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "code": self.code,
+            "findings": list(self.findings),
+            "declared_files": list(self.declared_files),
+            "truth_branch": self.truth_branch,
+            "audited_ref": self.audited_ref,
+            "audited_sha": self.audited_sha,
+        }
+
+
+@dataclass(frozen=True)
 class MergeReadinessInput:
     """Inputs evaluated at the MERGE_READINESS gate."""
 
@@ -845,6 +933,7 @@ class MergeReadinessInput:
     live_head_sha: str | None = None
     pr_state: str = "OPEN"
     mergeable: bool = True
+    declared_files_gate: DeclaredFilesGateInput | None = None
 
 
 @dataclass(frozen=True)
@@ -1381,6 +1470,16 @@ def merge_through_gates(
             f"mutation-point guard: live PR head {merge_readiness.live_head_sha} differs from verified head {head_sha}"
         )
 
+    if merge_readiness.declared_files_gate is not None:
+        dfg_result = check_declared_files_gate(
+            repo,
+            target_commit=head_sha,
+            gate_input=merge_readiness.declared_files_gate,
+            runner=runner,
+        )
+        if dfg_result.status != "passed":
+            mr_reasons.extend(dfg_result.findings)
+
     if mr_reasons:
         return MergeGateResult(
             status="blocked",
@@ -1514,45 +1613,74 @@ def merge_through_gates(
 
 
 @dataclass(frozen=True)
-class SubsectionCheckSpec:
-    """Declarative operations of one Declarations subsection checked against Base and default branch."""
+class ApplicationBranchCutResult:
+    """Outcome of cutting and checking out apply/<N> from a verified audited head."""
 
-    path: str
-    operation: str = "edit"  # "edit" | "new" | "delete" | "move" | "replace"
-    rename_to: str | None = None
-    expected_malleability: str | None = None
-    added_slugs: tuple[str, ...] = ()
-    removed_slugs: tuple[str, ...] = ()
-    added_headings: tuple[str, ...] = ()
-    removed_headings: tuple[str, ...] = ()
-    removed_lines: tuple[str, ...] = ()
-    context_lines: tuple[str, ...] = ()
-    infrastructure_nodes: tuple[str, ...] = ()
+    branch: str
+    head: str
+    truth_branch: str
+    audited_ref: str
+    audited_sha: str
+    affected_nodes: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "branch": self.branch,
+            "head": self.head,
+            "truth_branch": self.truth_branch,
+            "audited_ref": self.audited_ref,
+            "audited_sha": self.audited_sha,
+            "affected_nodes": list(self.affected_nodes),
+        }
 
 
 @dataclass(frozen=True)
-class ChangeApplicationRecord:
-    """Change metadata and Declarations checked by apply check."""
+class PreserveBranchResult:
+    """Outcome of preserving apply/<N> under an immutable kept-apply ref on lowering."""
+
+    change_number: int
+    branch: str
+    head: str
+    kept_ref: str
+    remote: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "change_number": self.change_number,
+            "branch": self.branch,
+            "head": self.head,
+            "kept_ref": self.kept_ref,
+            "remote": self.remote,
+        }
+
+
+@dataclass(frozen=True)
+class RebaseCheckInput:
+    """Inputs verified by run_rebase_check against the current default branch."""
 
     change_id: str
+    change_number: int
     base_commit: str
-    record_revision: str
-    audited_revision: str
-    reviewed_revision: str | None = None
+    audited_sha: str
+    truth_branch: str | None = None
+    apply_branch: str | None = None
+    audited_ref: str | None = None
     open_blockers: tuple[str, ...] = ()
-    blocking_builder_nodes: tuple[str, ...] = ()
-    subsections: tuple[SubsectionCheckSpec, ...] = ()
+    default_branch: str = "main"
 
 
 @dataclass(frozen=True)
-class ApplicationCheckResult:
-    """Result of running the Application check against the current default branch."""
+class RebaseCheckResult:
+    """Outcome of running the five-part rebase check against the default branch."""
 
     change_id: str
-    status: str  # "passed" | "waiting_on_blockers" | "drifted"
+    status: str  # "passed" | "waiting_on_blockers" | "failed"
     recommended_maturity: str  # "Applicable" | "Sliced"
     lower_to_sliced: bool
     findings: tuple[str, ...]
+    failure_codes: tuple[str, ...] = ()
+    rebased_head: str | None = None
+    pre_check_head: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1561,6 +1689,9 @@ class ApplicationCheckResult:
             "recommended_maturity": self.recommended_maturity,
             "lower_to_sliced": self.lower_to_sliced,
             "findings": list(self.findings),
+            "failure_codes": list(self.failure_codes),
+            "rebased_head": self.rebased_head,
+            "pre_check_head": self.pre_check_head,
         }
 
 
@@ -1584,199 +1715,855 @@ def _extract_malleability(spec_text: str) -> str:
     return match.group(1).strip().lower()
 
 
-def _has_slug(spec_text: str, slug: str) -> bool:
-    pattern = re.compile(
-        rf"^\s*-\s+(?:\[{re.escape(slug)}\]\([^)]+\)|{re.escape(slug)}):",
-        re.MULTILINE,
-    )
-    return pattern.search(spec_text) is not None
+def _parse_index_tuple(name: str) -> tuple[int, ...] | None:
+    match = _INDEX_PREFIX_RE.match(name)
+    if match is None:
+        return None
+    return tuple(int(part) for part in match.group(1).split("."))
 
 
-def _node_is_passing(
+def _is_node_dir_name(name: str) -> bool:
+    match = _NODE_SEG_RE.match(name)
+    return match is not None and match.group(3) in _NODE_KIND_ORDER
+
+
+def _node_dir_for_path(rel_path: str) -> str | None:
+    parts = Path(rel_path).parts
+    if not parts or parts[0] != _TREE_ROOT_NAME:
+        return None
+    last_node_idx: int | None = None
+    for idx in range(1, len(parts)):
+        if _is_node_dir_name(parts[idx]):
+            last_node_idx = idx
+    if last_node_idx is None:
+        return None
+    return Path(*parts[: last_node_idx + 1]).as_posix()
+
+
+def _node_sort_key(node_dir: str) -> tuple[tuple[tuple[int, ...], int, str], ...]:
+    parts = Path(node_dir).parts
+    key_items: list[tuple[tuple[int, ...], int, str]] = []
+    for seg in parts[1:]:
+        match = _NODE_SEG_RE.match(seg)
+        if match is not None:
+            idx_tuple = tuple(int(p) for p in match.group(1).split("."))
+            kind_rank = _NODE_KIND_ORDER.get(match.group(3), 99)
+            key_items.append((idx_tuple, kind_rank, match.group(2)))
+        else:
+            key_items.append(((999,), 99, seg))
+    return tuple(key_items)
+
+
+def _latest_binding_ref(
     repo: Path,
-    default_branch: str,
-    node_path: str,
+    change_number: int,
+    kind: str,
+    *,
+    runner: CommandRunner,
+) -> str:
+    prefix = f"refs/changes/{change_number}/{kind}/"
+    proc = _git(
+        ["for-each-ref", "--format=%(refname)", prefix],
+        repo=repo,
+        runner=runner,
+    )
+    slots: list[tuple[int, str]] = []
+    if proc.returncode == 0:
+        for line in proc.stdout.splitlines():
+            ref = line.strip()
+            if not ref.startswith(prefix):
+                continue
+            suffix = ref[len(prefix) :]
+            if suffix.isdigit():
+                slots.append((int(suffix), ref))
+    if slots:
+        slots.sort()
+        return slots[-1][1]
+    return f"{prefix}1"
+
+
+def _resolve_commit_optional(
+    repo: Path,
+    ref: str,
+    *,
+    runner: CommandRunner,
+) -> str | None:
+    proc = _git(["rev-parse", "--verify", f"{ref}^{{commit}}"], repo=repo, runner=runner)
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def _verify_audited_binding(
+    repo: Path,
+    *,
+    change_number: int,
+    audited_sha: str,
+    truth_branch: str,
+    audited_ref: str,
+    runner: CommandRunner,
+) -> tuple[str | None, str | None]:
+    logged_sha = _resolve_commit_optional(repo, audited_sha, runner=runner)
+    if logged_sha is None:
+        return None, f"logged audited SHA {audited_sha!r} does not resolve"
+    ref_sha = _resolve_commit_optional(repo, audited_ref, runner=runner)
+    if ref_sha is None or ref_sha != logged_sha:
+        return (
+            None,
+            f"audited ref {audited_ref!r} resolves to {ref_sha!r}, expected logged SHA {logged_sha!r}",
+        )
+    truth_sha = _resolve_commit_optional(
+        repo, f"refs/heads/{truth_branch}", runner=runner
+    )
+    if truth_sha is None or truth_sha != logged_sha:
+        return (
+            None,
+            f"truth branch {truth_branch!r} resolves to {truth_sha!r}, expected logged SHA {logged_sha!r}",
+        )
+    return logged_sha, None
+
+
+def _parse_name_status(
+    repo: Path,
+    rev_range: str,
+    *,
+    runner: CommandRunner,
+) -> tuple[set[str], set[str], set[str], list[tuple[str, str]], set[str]]:
+    out = _git_checked(
+        ["diff", "--name-status", "-M", rev_range],
+        repo=repo,
+        runner=runner,
+    )
+    added: set[str] = set()
+    modified: set[str] = set()
+    deleted: set[str] = set()
+    renames: list[tuple[str, str]] = []
+    all_paths: set[str] = set()
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        cols = line.split("\t")
+        code = cols[0]
+        if code.startswith("R") and len(cols) >= 3:
+            old_p = Path(cols[1]).as_posix()
+            new_p = Path(cols[2]).as_posix()
+            deleted.add(old_p)
+            added.add(new_p)
+            renames.append((old_p, new_p))
+            all_paths.add(old_p)
+            all_paths.add(new_p)
+        elif code.startswith("C") and len(cols) >= 3:
+            new_p = Path(cols[2]).as_posix()
+            added.add(new_p)
+            all_paths.add(new_p)
+        elif len(cols) >= 2:
+            p = Path(cols[1]).as_posix()
+            all_paths.add(p)
+            if code == "A":
+                added.add(p)
+            elif code == "D":
+                deleted.add(p)
+            else:
+                modified.add(p)
+    return added, modified, deleted, renames, all_paths
+
+
+def _is_slug_link_only_text_diff(expected_text: str, actual_text: str) -> bool:
+    """Return True when actual_text differs from expected_text strictly by non-Audit slug links."""
+    if expected_text == actual_text:
+        return True
+    exp_norm = expected_text.replace("\r\n", "\n")
+    act_norm = actual_text.replace("\r\n", "\n")
+    if exp_norm == act_norm:
+        return True
+    exp_lines = exp_norm.splitlines()
+    act_lines = act_norm.splitlines()
+    if len(exp_lines) != len(act_lines):
+        return False
+
+    in_audit_section = False
+    for old_line, new_line in zip(exp_lines, act_lines, strict=True):
+        if _AUDIT_HEADING_RE.match(old_line):
+            in_audit_section = True
+        elif _ANY_HEADING_RE.match(old_line):
+            in_audit_section = False
+        if old_line == new_line:
+            continue
+        if in_audit_section:
+            return False
+        old_plain = _PLAIN_SLUG_LINE_RE.match(old_line)
+        new_linked = _LINKED_SLUG_LINE_RE.match(new_line)
+        if old_plain is not None and new_linked is not None:
+            if (
+                old_plain.group(1) == new_linked.group(1)
+                and old_plain.group(2) == new_linked.group(3)
+            ):
+                continue
+            return False
+        old_sub = _PLAIN_SUBSECTION_RE.match(old_line)
+        new_sub = _LINKED_SUBSECTION_RE.match(new_line)
+        if old_sub is not None and new_sub is not None:
+            if (
+                old_sub.group(1) == new_sub.group(1)
+                and old_sub.group(2) == new_sub.group(2)
+            ):
+                continue
+            return False
+        return False
+    return True
+
+
+def check_declared_files_gate(
+    repo: Path,
+    *,
+    target_commit: str,
+    gate_input: DeclaredFilesGateInput,
+    runner: CommandRunner = default_runner,
+) -> DeclaredFilesGateResult:
+    """Verify audited bindings and confirm declared files hold only slug links and Mechanical Repairs."""
+    truth_branch = (
+        gate_input.truth_branch.strip()
+        if gate_input.truth_branch and gate_input.truth_branch.strip()
+        else f"change/{gate_input.change_number}"
+    )
+    audited_ref = (
+        gate_input.audited_ref.strip()
+        if gate_input.audited_ref and gate_input.audited_ref.strip()
+        else _latest_binding_ref(
+            repo, gate_input.change_number, "audited", runner=runner
+        )
+    )
+    logged_sha, binding_err = _verify_audited_binding(
+        repo,
+        change_number=gate_input.change_number,
+        audited_sha=gate_input.audited_sha,
+        truth_branch=truth_branch,
+        audited_ref=audited_ref,
+        runner=runner,
+    )
+    if binding_err is not None or logged_sha is None:
+        return DeclaredFilesGateResult(
+            status="failed",
+            code="binding_sha_mismatch",
+            findings=(
+                f"binding_sha_mismatch: {binding_err or 'audited binding check failed'}",
+            ),
+            declared_files=(),
+            truth_branch=truth_branch,
+            audited_ref=audited_ref,
+            audited_sha=gate_input.audited_sha,
+        )
+
+    base_sha = _resolve_commit_optional(repo, gate_input.base_commit, runner=runner)
+    if base_sha is None:
+        return DeclaredFilesGateResult(
+            status="failed",
+            code="binding_sha_mismatch",
+            findings=(
+                f"binding_sha_mismatch: base commit {gate_input.base_commit!r} does not resolve",
+            ),
+            declared_files=(),
+            truth_branch=truth_branch,
+            audited_ref=audited_ref,
+            audited_sha=logged_sha,
+        )
+    target_sha = _resolve_commit_optional(repo, target_commit, runner=runner)
+    if target_sha is None:
+        return DeclaredFilesGateResult(
+            status="failed",
+            code="binding_sha_mismatch",
+            findings=(
+                f"binding_sha_mismatch: target commit {target_commit!r} does not resolve",
+            ),
+            declared_files=(),
+            truth_branch=truth_branch,
+            audited_ref=audited_ref,
+            audited_sha=logged_sha,
+        )
+
+    _, _, _, _, all_declared = _parse_name_status(
+        repo, f"{base_sha}..{logged_sha}", runner=runner
+    )
+    declared_files = tuple(sorted(all_declared))
+
+    repairs_by_path: dict[str, list[RepairFinding]] = {}
+    for repair in gate_input.mechanical_repairs:
+        norm = Path(repair.path).as_posix()
+        repairs_by_path.setdefault(norm, []).append(repair)
+
+    findings: list[str] = []
+    first_code: str | None = None
+
+    for rel_path in declared_files:
+        audited_text = _git_show_optional(repo, logged_sha, rel_path, runner=runner)
+        target_text = _git_show_optional(repo, target_sha, rel_path, runner=runner)
+        if audited_text == target_text:
+            continue
+        if _DECISION_RECORD_RE.search(rel_path) is not None:
+            findings.append(
+                f"decision_record_modified: declared Decision Record {rel_path!r} differs from audited head {logged_sha}"
+            )
+            if first_code is None:
+                first_code = "decision_record_modified"
+            continue
+        if audited_text is None or target_text is None:
+            findings.append(
+                f"declared_file_modified: declared file {rel_path!r} presence differs between audited head {logged_sha} and {target_sha}"
+            )
+            if first_code is None:
+                first_code = "declared_file_modified"
+            continue
+
+        repaired_text = audited_text
+        for repair in repairs_by_path.get(rel_path, ()):
+            if repair.kind in MECHANICAL_REPAIR_KINDS and repair.old_text in repaired_text:
+                repaired_text = repaired_text.replace(
+                    repair.old_text, repair.new_text, 1
+                )
+
+        if repaired_text == target_text:
+            continue
+        if rel_path.endswith(".spec.md") and _is_slug_link_only_text_diff(
+            repaired_text, target_text
+        ):
+            continue
+
+        findings.append(
+            f"declared_file_modified: declared file {rel_path!r} differs from audited head {logged_sha} beyond slug links and recorded Mechanical Repairs"
+        )
+        if first_code is None:
+            first_code = "declared_file_modified"
+
+    if findings:
+        return DeclaredFilesGateResult(
+            status="failed",
+            code=first_code,
+            findings=tuple(findings),
+            declared_files=declared_files,
+            truth_branch=truth_branch,
+            audited_ref=audited_ref,
+            audited_sha=logged_sha,
+        )
+
+    return DeclaredFilesGateResult(
+        status="passed",
+        code=None,
+        findings=(),
+        declared_files=declared_files,
+        truth_branch=truth_branch,
+        audited_ref=audited_ref,
+        audited_sha=logged_sha,
+    )
+
+
+def _spec_file_in_tree(
+    repo: Path,
+    ref: str,
+    node_dir: str,
+    *,
+    runner: CommandRunner,
+) -> str | None:
+    proc = _git(["ls-tree", "--name-only", ref, f"{node_dir}/"], repo=repo, runner=runner)
+    if proc.returncode != 0:
+        return None
+    for line in proc.stdout.splitlines():
+        rel = line.strip()
+        if rel.endswith(".spec.md"):
+            return rel
+    return None
+
+
+def _normalize_target_path(raw_target: str, node_dir: str) -> str | None:
+    clean = raw_target.split("#", 1)[0].strip()
+    if not clean or clean.startswith(("http://", "https://", "mailto:")):
+        return None
+    if clean.startswith(f"{_TREE_ROOT_NAME}/") or clean == _TREE_ROOT_NAME:
+        return Path(os.path.normpath(clean)).as_posix()
+    joined = Path(os.path.normpath(str(Path(node_dir) / clean))).as_posix()
+    if joined.startswith(".."):
+        return None
+    return joined
+
+
+def _extract_spec_references(spec_text: str, node_dir: str) -> set[str]:
+    refs: set[str] = set()
+    for target in _MARKDOWN_LINK_RE.findall(spec_text):
+        norm = _normalize_target_path(target, node_dir)
+        if norm is not None:
+            refs.add(norm)
+    for span in _CODE_SPAN_RE.findall(spec_text):
+        cleaned = span.strip()
+        if cleaned.startswith(f"{_TREE_ROOT_NAME}/"):
+            refs.add(Path(os.path.normpath(cleaned)).as_posix())
+    return refs
+
+
+def _path_existed_in_tree(
+    repo: Path,
+    ref: str,
+    rel_path: str,
     *,
     runner: CommandRunner,
 ) -> bool:
-    status_rel = f"{node_path.rstrip('/')}/spx.status.json"
-    content = _git_show_optional(repo, default_branch, status_rel, runner=runner)
-    if content is None:
-        return False
-    try:
-        parsed = json.loads(content)
-    except json.JSONDecodeError:
-        return False
-    return (
-        isinstance(parsed, Mapping)
-        and str(parsed.get("state", "")).lower() == "passing"
+    proc = _git(["ls-tree", "-r", "--name-only", ref, "--", rel_path], repo=repo, runner=runner)
+    return proc.returncode == 0 and bool(proc.stdout.strip())
+
+
+def cut_application_branch(
+    repo: Path,
+    *,
+    change_number: int,
+    base_commit: str,
+    audited_sha: str,
+    truth_branch: str | None = None,
+    audited_ref: str | None = None,
+    runner: CommandRunner = default_runner,
+) -> ApplicationBranchCutResult:
+    """Verify audited binding and cut apply/<N> from the audited head without modifying change/<N>."""
+    if change_number < 1:
+        raise ApplyError(f"change_number must be positive, got {change_number}")
+    resolved_truth = truth_branch or f"change/{change_number}"
+    resolved_ref = audited_ref or _latest_binding_ref(
+        repo, change_number, "audited", runner=runner
+    )
+    apply_branch = f"apply/{change_number}"
+
+    logged_sha, err = _verify_audited_binding(
+        repo,
+        change_number=change_number,
+        audited_sha=audited_sha,
+        truth_branch=resolved_truth,
+        audited_ref=resolved_ref,
+        runner=runner,
+    )
+    if err is not None or logged_sha is None:
+        raise ApplyError(f"binding_sha_mismatch: {err}", code="binding_sha_mismatch")
+
+    base_sha = _resolve_commit_optional(repo, base_commit, runner=runner)
+    if base_sha is None:
+        raise ApplyError(f"Base commit {base_commit!r} does not resolve")
+
+    _, _, _, _, truth_paths = _parse_name_status(
+        repo, f"{base_sha}..{logged_sha}", runner=runner
+    )
+    node_dirs: set[str] = set()
+    for rel in truth_paths:
+        nd = _node_dir_for_path(rel)
+        if nd is not None:
+            node_dirs.add(nd)
+    ordered_nodes = tuple(sorted(node_dirs, key=_node_sort_key))
+
+    exists_proc = _git(
+        ["show-ref", "--verify", "--quiet", f"refs/heads/{apply_branch}"],
+        repo=repo,
+        runner=runner,
+    )
+    if exists_proc.returncode == 0:
+        raise ApplyError(f"Application branch {apply_branch!r} already exists")
+
+    _git_checked(["checkout", "-b", apply_branch, logged_sha], repo=repo, runner=runner)
+    return ApplicationBranchCutResult(
+        branch=apply_branch,
+        head=logged_sha,
+        truth_branch=resolved_truth,
+        audited_ref=resolved_ref,
+        audited_sha=logged_sha,
+        affected_nodes=ordered_nodes,
     )
 
 
-def run_application_check(
+def preserve_application_branch(
     repo: Path,
     *,
-    record: ChangeApplicationRecord,
-    default_branch: str = "main",
+    change_number: int,
+    apply_branch: str | None = None,
+    target_slot: int | None = None,
+    remote: str = "origin",
     runner: CommandRunner = default_runner,
-) -> ApplicationCheckResult:
-    """Run the Application check against the current default branch."""
-    if record.open_blockers:
-        return ApplicationCheckResult(
-            change_id=record.change_id,
+) -> PreserveBranchResult:
+    """Push apply/<N> head to an immutable refs/changes/<N>/kept-apply/<k> ref without force-push."""
+    if change_number < 1:
+        raise ApplyError(f"change_number must be positive, got {change_number}")
+    branch = apply_branch or f"apply/{change_number}"
+    head_sha = _resolve_commit_optional(repo, f"refs/heads/{branch}", runner=runner)
+    if head_sha is None:
+        raise ApplyError(f"Application branch {branch!r} does not resolve")
+
+    prefix = f"refs/changes/{change_number}/kept-apply/"
+    ls_proc = _git(["ls-remote", remote, f"{prefix}*"], repo=repo, runner=runner)
+    if ls_proc.returncode != 0:
+        detail = (ls_proc.stderr or ls_proc.stdout).strip()
+        raise ApplyError(f"git ls-remote {remote} failed: {detail}")
+
+    existing_slots: dict[int, str] = {}
+    for line in ls_proc.stdout.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 2:
+            continue
+        sha_val, ref_name = parts[0], parts[1]
+        if ref_name.startswith(prefix):
+            suffix = ref_name[len(prefix) :]
+            if suffix.isdigit():
+                existing_slots[int(suffix)] = sha_val
+
+    if target_slot is not None:
+        if target_slot < 1:
+            raise ApplyError(f"target_slot must be positive, got {target_slot}")
+        if target_slot in existing_slots:
+            raise ApplyError(
+                f"binding_exists: {prefix}{target_slot} already exists on {remote}",
+                code="binding_exists",
+            )
+        slot = target_slot
+    else:
+        slot = max(existing_slots, default=0) + 1
+
+    target_ref = f"{prefix}{slot}"
+    push_proc = _git(
+        ["push", remote, f"{head_sha}:{target_ref}"],
+        repo=repo,
+        runner=runner,
+    )
+    if push_proc.returncode != 0:
+        detail = (push_proc.stderr or push_proc.stdout).strip()
+        lower_detail = detail.lower()
+        if (
+            "already exists" in lower_detail
+            or "non-fast-forward" in lower_detail
+            or "rejected" in lower_detail
+        ):
+            raise ApplyError(
+                f"binding_exists: {target_ref} already exists on {remote}: {detail}",
+                code="binding_exists",
+            )
+        raise ApplyError(f"git push to {target_ref} failed: {detail}")
+
+    return PreserveBranchResult(
+        change_number=change_number,
+        branch=branch,
+        head=head_sha,
+        kept_ref=target_ref,
+        remote=remote,
+    )
+
+
+def run_rebase_check(
+    repo: Path,
+    *,
+    check_input: RebaseCheckInput,
+    runner: CommandRunner = default_runner,
+) -> RebaseCheckResult:
+    """Run the five-part rebase check against the default branch, rebasing apply/<N> only on pass."""
+    truth_branch = check_input.truth_branch or f"change/{check_input.change_number}"
+    apply_branch = check_input.apply_branch or f"apply/{check_input.change_number}"
+    audited_ref = check_input.audited_ref or _latest_binding_ref(
+        repo, check_input.change_number, "audited", runner=runner
+    )
+    default_branch = check_input.default_branch
+
+    pre_head = _resolve_commit_optional(
+        repo, f"refs/heads/{apply_branch}", runner=runner
+    )
+
+    if check_input.open_blockers:
+        return RebaseCheckResult(
+            change_id=check_input.change_id,
             status="waiting_on_blockers",
             recommended_maturity="Applicable",
             lower_to_sliced=False,
             findings=tuple(
-                f"open blocking Change: {blk}" for blk in record.open_blockers
+                f"open blocking Change: {blk}" for blk in check_input.open_blockers
             ),
+            failure_codes=(),
+            rebased_head=None,
+            pre_check_head=pre_head,
         )
 
+    logged_sha, binding_err = _verify_audited_binding(
+        repo,
+        change_number=check_input.change_number,
+        audited_sha=check_input.audited_sha,
+        truth_branch=truth_branch,
+        audited_ref=audited_ref,
+        runner=runner,
+    )
+    if binding_err is not None or logged_sha is None:
+        return RebaseCheckResult(
+            change_id=check_input.change_id,
+            status="failed",
+            recommended_maturity="Sliced",
+            lower_to_sliced=True,
+            findings=(f"binding-sha-mismatch: {binding_err}",),
+            failure_codes=("binding-sha-mismatch",),
+            rebased_head=None,
+            pre_check_head=pre_head,
+        )
+
+    base_sha = _resolve_commit_optional(repo, check_input.base_commit, runner=runner)
+    default_sha = _resolve_commit_optional(repo, default_branch, runner=runner)
+    if base_sha is None or default_sha is None or pre_head is None:
+        return RebaseCheckResult(
+            change_id=check_input.change_id,
+            status="failed",
+            recommended_maturity="Sliced",
+            lower_to_sliced=True,
+            findings=(
+                f"binding-sha-mismatch: missing base ({base_sha!r}), default ({default_sha!r}), or apply ({pre_head!r}) ref",
+            ),
+            failure_codes=("binding-sha-mismatch",),
+            rebased_head=None,
+            pre_check_head=pre_head,
+        )
+
+    truth_added, _, truth_deleted, truth_renames, truth_all = _parse_name_status(
+        repo, f"{base_sha}..{logged_sha}", runner=runner
+    )
+    main_added, _, _, _, main_all = _parse_name_status(
+        repo, f"{base_sha}..{default_sha}", runner=runner
+    )
+
+    touched_node_dirs: set[str] = set()
+    for rel in truth_all:
+        nd = _node_dir_for_path(rel)
+        if nd is not None:
+            touched_node_dirs.add(nd)
+
+    deleted_or_moved_dirs: set[str] = set()
+    for rel in truth_deleted:
+        if rel.endswith(".spec.md"):
+            nd = _node_dir_for_path(rel)
+            if nd is not None:
+                deleted_or_moved_dirs.add(nd)
+    for old_p, new_p in truth_renames:
+        old_nd = _node_dir_for_path(old_p)
+        new_nd = _node_dir_for_path(new_p)
+        if old_nd is not None and old_nd != new_nd:
+            deleted_or_moved_dirs.add(old_nd)
+
     findings: list[str] = []
-    base_proc = _git(
-        ["rev-parse", "--verify", f"{record.base_commit}^{{commit}}"],
+    codes: list[str] = []
+
+    def _add_failure(code: str, detail: str) -> None:
+        if code not in codes:
+            codes.append(code)
+        findings.append(f"{code}: {detail}")
+
+    # Failure 1b: file name or sibling Index collision on newly added Nodes / Decision Records
+    truth_new_entries: list[tuple[str, str, tuple[int, ...] | None, str]] = []
+    seen_truth_new: set[str] = set()
+    for rel in sorted(truth_added):
+        if rel.endswith((".adr.md", ".pdr.md")):
+            parent = Path(rel).parent.as_posix()
+            name = Path(rel).name
+            if rel not in seen_truth_new and not _path_existed_in_tree(
+                repo, base_sha, rel, runner=runner
+            ):
+                seen_truth_new.add(rel)
+                truth_new_entries.append((parent, name, _parse_index_tuple(name), rel))
+        elif rel.endswith(".spec.md"):
+            nd = _node_dir_for_path(rel)
+            if (
+                nd is not None
+                and nd not in seen_truth_new
+                and not _path_existed_in_tree(repo, base_sha, nd, runner=runner)
+            ):
+                seen_truth_new.add(nd)
+                parent = Path(nd).parent.as_posix()
+                name = Path(nd).name
+                truth_new_entries.append((parent, name, _parse_index_tuple(name), nd))
+
+    main_new_entries: list[tuple[str, str, tuple[int, ...] | None, str]] = []
+    seen_main_new: set[str] = set()
+    for rel in sorted(main_added):
+        if rel.endswith((".adr.md", ".pdr.md")):
+            parent = Path(rel).parent.as_posix()
+            name = Path(rel).name
+            if rel not in seen_main_new and not _path_existed_in_tree(
+                repo, base_sha, rel, runner=runner
+            ):
+                seen_main_new.add(rel)
+                main_new_entries.append((parent, name, _parse_index_tuple(name), rel))
+        elif rel.endswith(".spec.md"):
+            nd = _node_dir_for_path(rel)
+            if (
+                nd is not None
+                and nd not in seen_main_new
+                and not _path_existed_in_tree(repo, base_sha, nd, runner=runner)
+            ):
+                seen_main_new.add(nd)
+                parent = Path(nd).parent.as_posix()
+                name = Path(nd).name
+                main_new_entries.append((parent, name, _parse_index_tuple(name), nd))
+
+    for t_parent, t_name, t_idx, t_path in truth_new_entries:
+        for m_parent, m_name, m_idx, m_path in main_new_entries:
+            if t_parent != m_parent:
+                continue
+            if t_name == m_name or (t_idx is not None and m_idx == t_idx):
+                _add_failure(
+                    "name-or-index-collision",
+                    f"{t_path} collides with {default_branch} addition {m_path}",
+                )
+
+    # Failure 2: Governing Decision Record added or edited at Index <= touched Node in Node dir or ancestor
+    for rel in sorted(main_all):
+        if not rel.endswith((".adr.md", ".pdr.md")):
+            continue
+        dec_parent = Path(rel).parent.as_posix()
+        dec_idx = _parse_index_tuple(Path(rel).name)
+        if dec_idx is None:
+            continue
+        for nd in sorted(touched_node_dirs):
+            nd_path = Path(nd)
+            # Check Node's own directory (index <= Node's own index) and ancestor directories
+            cur = nd_path
+            while len(cur.parts) >= 2 and cur.parts[0] == _TREE_ROOT_NAME:
+                cur_idx = _parse_index_tuple(cur.name)
+                if (
+                    cur_idx is not None
+                    and (
+                        dec_parent == cur.parent.as_posix()
+                        or dec_parent == cur.as_posix()
+                    )
+                    and dec_idx <= cur_idx
+                ):
+                    _add_failure(
+                        "governing-decision-changed",
+                        f"Decision Record {rel} governs {nd}",
+                    )
+                    break
+                cur = cur.parent
+
+    # Failure 3: Cited Decision Record, linked contract, or lower-Index provider spec edited
+    for nd in sorted(touched_node_dirs):
+        spec_texts: list[str] = []
+        for ref_name in (logged_sha, base_sha):
+            spec_rel = _spec_file_in_tree(repo, ref_name, nd, runner=runner)
+            if spec_rel is not None:
+                text = _git_show_optional(repo, ref_name, spec_rel, runner=runner)
+                if text is not None:
+                    spec_texts.append(text)
+        refs: set[str] = set()
+        for text in spec_texts:
+            refs.update(_extract_spec_references(text, nd))
+
+        nd_idx = _parse_index_tuple(Path(nd).name)
+        for rel in sorted(main_all):
+            if rel.endswith((".adr.md", ".pdr.md")) and rel in refs:
+                _add_failure(
+                    "cited-decision-changed",
+                    f"cited Decision Record {rel} changed on {default_branch} for {nd}",
+                )
+            elif "contracts" in Path(rel).parts and (
+                rel in refs or Path(rel).parent.as_posix() in refs
+            ):
+                _add_failure(
+                    "linked-contract-changed",
+                    f"linked contract {rel} changed on {default_branch} for {nd}",
+                )
+            elif rel.endswith(".spec.md"):
+                prov_dir = _node_dir_for_path(rel)
+                if prov_dir is None or prov_dir == nd:
+                    continue
+                if rel not in refs and prov_dir not in refs:
+                    continue
+                prov_idx = _parse_index_tuple(Path(prov_dir).name)
+                if nd_idx is not None and prov_idx is not None and prov_idx < nd_idx:
+                    _add_failure(
+                        "provider-spec-changed",
+                        f"consumed lower-Index provider {rel} changed on {default_branch} for {nd}",
+                    )
+
+    # Failure 4: Malleability changed on a touched Node after Base
+    for nd in sorted(touched_node_dirs):
+        base_spec_rel = _spec_file_in_tree(repo, base_sha, nd, runner=runner)
+        head_spec_rel = _spec_file_in_tree(repo, default_sha, nd, runner=runner)
+        if base_spec_rel is None or head_spec_rel is None:
+            continue
+        base_text = _git_show_optional(repo, base_sha, base_spec_rel, runner=runner)
+        head_text = _git_show_optional(repo, default_sha, head_spec_rel, runner=runner)
+        if base_text is None or head_text is None:
+            continue
+        base_mal = _extract_malleability(base_text)
+        head_mal = _extract_malleability(head_text)
+        if base_mal != head_mal:
+            _add_failure(
+                "malleability-changed",
+                f"Malleability of {nd} changed from {base_mal!r} to {head_mal!r} on {default_branch}",
+            )
+
+    # Failure 5: Change inside subtree of a Node that truth branch deletes or moves
+    for dead_dir in sorted(deleted_or_moved_dirs):
+        for rel in sorted(main_all):
+            if rel == dead_dir or rel.startswith(dead_dir + "/"):
+                _add_failure(
+                    "deleted-or-moved-branch-changed",
+                    f"{default_branch} changed {rel} inside deleted or moved Node {dead_dir}",
+                )
+
+    if findings:
+        return RebaseCheckResult(
+            change_id=check_input.change_id,
+            status="failed",
+            recommended_maturity="Sliced",
+            lower_to_sliced=True,
+            findings=tuple(findings),
+            failure_codes=tuple(codes),
+            rebased_head=None,
+            pre_check_head=pre_head,
+        )
+
+    # Failure 1a / Clean rebase: rebase apply/<N> onto default_branch
+    anc_proc = _git(
+        ["merge-base", "--is-ancestor", default_sha, pre_head],
         repo=repo,
         runner=runner,
     )
-    if base_proc.returncode != 0:
-        findings.append(f"Base commit {record.base_commit!r} does not resolve")
-
-    if record.record_revision != record.audited_revision:
-        findings.append(
-            f"record revision {record.record_revision!r} differs from audited revision {record.audited_revision!r}"
-        )
-    if (
-        record.reviewed_revision is not None
-        and record.record_revision != record.reviewed_revision
-    ):
-        findings.append(
-            f"record revision {record.record_revision!r} differs from Operator-reviewed revision {record.reviewed_revision!r}"
+    if anc_proc.returncode == 0:
+        return RebaseCheckResult(
+            change_id=check_input.change_id,
+            status="passed",
+            recommended_maturity="Applicable",
+            lower_to_sliced=False,
+            findings=(),
+            failure_codes=(),
+            rebased_head=pre_head,
+            pre_check_head=pre_head,
         )
 
-    if findings:
-        return ApplicationCheckResult(
-            change_id=record.change_id,
-            status="drifted",
+    orig_branch = _current_branch(repo, runner=runner)
+    if orig_branch != apply_branch:
+        _git_checked(["checkout", apply_branch], repo=repo, runner=runner)
+
+    rebase_proc = _git(["rebase", default_branch], repo=repo, runner=runner)
+    if rebase_proc.returncode != 0:
+        detail = (rebase_proc.stderr or rebase_proc.stdout).strip()
+        _git(["rebase", "--abort"], repo=repo, runner=runner)
+        if orig_branch is not None and orig_branch != apply_branch:
+            _git(["checkout", orig_branch], repo=repo, runner=runner)
+        return RebaseCheckResult(
+            change_id=check_input.change_id,
+            status="failed",
             recommended_maturity="Sliced",
             lower_to_sliced=True,
-            findings=tuple(findings),
+            findings=(
+                f"git-conflict: rebase of {apply_branch} onto {default_branch} conflicted: {detail}",
+            ),
+            failure_codes=("git-conflict",),
+            rebased_head=None,
+            pre_check_head=pre_head,
         )
 
-    created_earlier: set[str] = set()
-    builder_nodes = set(record.blocking_builder_nodes)
-
-    for sub in record.subsections:
-        base_text = _git_show_optional(
-            repo, record.base_commit, sub.path, runner=runner
-        )
-        head_text = _git_show_optional(repo, default_branch, sub.path, runner=runner)
-
-        for infra_node in sub.infrastructure_nodes:
-            if infra_node in created_earlier or infra_node in builder_nodes:
-                continue
-            if not _node_is_passing(repo, default_branch, infra_node, runner=runner):
-                findings.append(
-                    f"infrastructure Node {infra_node!r} is not Passing on {default_branch}"
-                )
-
-        if sub.operation == "new":
-            if head_text is not None:
-                findings.append(
-                    f"new file {sub.path!r} already exists on {default_branch}"
-                )
-            created_earlier.add(sub.path)
-            continue
-
-        if sub.operation == "delete":
-            if head_text is None:
-                findings.append(
-                    f"deleted target {sub.path!r} is absent on {default_branch}"
-                )
-            elif base_text != head_text:
-                findings.append(
-                    f"deleted target {sub.path!r} drifted between Base and {default_branch}"
-                )
-            continue
-
-        if sub.operation == "move":
-            if head_text is None:
-                findings.append(
-                    f"move source {sub.path!r} is absent on {default_branch}"
-                )
-            elif base_text != head_text:
-                findings.append(
-                    f"move source {sub.path!r} drifted between Base and {default_branch}"
-                )
-            if not sub.rename_to:
-                findings.append(f"move subsection {sub.path!r} missing rename_to path")
-            else:
-                dest_text = _git_show_optional(
-                    repo, default_branch, sub.rename_to, runner=runner
-                )
-                if dest_text is not None:
-                    findings.append(
-                        f"move destination {sub.rename_to!r} already exists on {default_branch}"
-                    )
-                created_earlier.add(sub.rename_to)
-            continue
-
-        if sub.operation == "replace":
-            if head_text is None or base_text != head_text:
-                findings.append(
-                    f"replaced file {sub.path!r} drifted between Base and {default_branch}"
-                )
-            continue
-
-        # Default: edit
-        if head_text is None and sub.path not in created_earlier:
-            findings.append(f"edited target {sub.path!r} is absent on {default_branch}")
-            continue
-        effective_head = head_text or ""
-        effective_base = base_text or ""
-
-        if sub.expected_malleability is not None:
-            base_mal = _extract_malleability(effective_base)
-            head_mal = _extract_malleability(effective_head)
-            if base_mal != head_mal or head_mal != sub.expected_malleability.lower():
-                findings.append(
-                    f"Malleability of {sub.path!r} drifted (base={base_mal}, {default_branch}={head_mal}, expected={sub.expected_malleability})"
-                )
-
-        removed_set = set(sub.removed_slugs)
-        for slug in sub.added_slugs:
-            if slug not in removed_set and _has_slug(effective_head, slug):
-                findings.append(f"added slug {slug!r} already present in {sub.path!r}")
-        for slug in sub.removed_slugs:
-            if not _has_slug(effective_head, slug):
-                findings.append(f"removed slug {slug!r} absent from {sub.path!r}")
-        for heading in sub.added_headings:
-            if heading not in sub.removed_headings and heading in effective_head:
-                findings.append(
-                    f"added heading {heading!r} already present in {sub.path!r}"
-                )
-        for heading in sub.removed_headings:
-            if heading not in effective_head:
-                findings.append(f"removed heading {heading!r} absent from {sub.path!r}")
-        for line in (*sub.removed_lines, *sub.context_lines):
-            if line not in effective_base or line not in effective_head:
-                findings.append(
-                    f"line {line!r} in {sub.path!r} does not match Base on {default_branch}"
-                )
-
-    if findings:
-        return ApplicationCheckResult(
-            change_id=record.change_id,
-            status="drifted",
-            recommended_maturity="Sliced",
-            lower_to_sliced=True,
-            findings=tuple(findings),
-        )
-    return ApplicationCheckResult(
-        change_id=record.change_id,
+    rebased_head = _git_checked(["rev-parse", "HEAD"], repo=repo, runner=runner).strip()
+    return RebaseCheckResult(
+        change_id=check_input.change_id,
         status="passed",
         recommended_maturity="Applicable",
         lower_to_sliced=False,
         findings=(),
+        failure_codes=(),
+        rebased_head=rebased_head,
+        pre_check_head=pre_head,
     )
 
 
@@ -1934,6 +2721,17 @@ def apply_mechanical_repair(
 ) -> MechanicalRepairResult:
     """Apply and commit a Mechanical Repair inside boundary and rerun Validate and invalidated checks."""
     normalized_path = finding.path.strip().replace("\\", "/")
+    branch = _current_branch(repo, runner=runner)
+    if branch is not None and _TRUTH_BRANCH_RE.match(branch):
+        return MechanicalRepairResult(
+            status="refused",
+            path=normalized_path,
+            kind=finding.kind,
+            reason=f"apply_mechanical_repair refuses truth branch {branch!r}; never commit on a truth branch",
+            commit_sha=None,
+            validate_passed=False,
+            invalidated_passed=False,
+        )
     if _DECISION_RECORD_RE.search(normalized_path):
         return MechanicalRepairResult(
             status="refused",
@@ -2055,6 +2853,21 @@ def record_handoff(
     scratch_dir: Path,
 ) -> HandoffResult:
     """Validate and stage an operational Handoff and release Transition block with no Operator words."""
+    num_match = _CHANGE_NUM_RE.search(handoff.change_id.strip())
+    if num_match is None:
+        raise ApplyError(
+            f"Handoff change_id {handoff.change_id!r} must end with a positive Change number"
+        )
+    expected_apply_branch = f"apply/{int(num_match.group(1))}"
+    branch_val = handoff.branch.strip()
+    if _TRUTH_BRANCH_RE.match(branch_val):
+        raise ApplyError(
+            f"Handoff must name Application branch {expected_apply_branch!r}, never truth branch {branch_val!r}"
+        )
+    if branch_val != expected_apply_branch:
+        raise ApplyError(
+            f"Handoff must name Application branch {expected_apply_branch!r}, got {branch_val!r}"
+        )
     completed_str = (
         ", ".join(handoff.completed_subsections)
         if handoff.completed_subsections
@@ -2130,6 +2943,7 @@ class CloseInput:
     merge_commit: str | None = None
     changeset_ref: str | None = None
     position: str | None = None
+    declared_files_gate: DeclaredFilesGateInput | None = None
 
 
 @dataclass(frozen=True)
@@ -2190,6 +3004,15 @@ def verify_close_conditions(
                 reasons.append(
                     f"merge commit {close_input.merge_commit!r} is not an ancestor of {default_branch!r}"
                 )
+            elif close_input.declared_files_gate is not None:
+                dfg_result = check_declared_files_gate(
+                    repo,
+                    target_commit=close_input.merge_commit,
+                    gate_input=close_input.declared_files_gate,
+                    runner=runner,
+                )
+                if dfg_result.status != "passed":
+                    reasons.extend(dfg_result.findings)
     elif mode == "none":
         if close_input.merge_commit is not None:
             reasons.append("none Leaf must carry no merge commit")
@@ -2241,6 +3064,31 @@ def verify_close_conditions(
     )
 
 
+def _parse_declared_files_gate(
+    raw: Mapping[str, Any] | None,
+) -> DeclaredFilesGateInput | None:
+    if raw is None:
+        return None
+    repairs = tuple(
+        RepairFinding(
+            path=str(r["path"]),
+            kind=str(r["kind"]),
+            old_text=str(r["old_text"]),
+            new_text=str(r["new_text"]),
+            summary=str(r.get("summary", "")),
+        )
+        for r in raw.get("mechanical_repairs", ())
+    )
+    return DeclaredFilesGateInput(
+        change_number=int(raw["change_number"]),
+        base_commit=str(raw["base_commit"]),
+        audited_sha=str(raw["audited_sha"]),
+        truth_branch=raw.get("truth_branch"),
+        audited_ref=raw.get("audited_ref"),
+        mechanical_repairs=repairs,
+    )
+
+
 def _load_json_object(path: Path) -> dict[str, Any]:
     parsed = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(parsed, dict):
@@ -2256,12 +3104,34 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_check = sub.add_parser(
-        "check", help="Run the Application check against the default branch."
+        "check", help="Run the five-part rebase check against the default branch."
     )
     p_check.add_argument("--repo", type=Path, required=True)
     p_check.add_argument("--record-file", type=Path, required=True)
     p_check.add_argument("--default-branch", default="main")
     p_check.add_argument("--format", choices=("text", "json"), default="json")
+
+    p_cut = sub.add_parser(
+        "cut", help="Verify audited binding and cut apply/<N> from the audited head."
+    )
+    p_cut.add_argument("--repo", type=Path, required=True)
+    p_cut.add_argument("--change", dest="change_number", type=int, required=True)
+    p_cut.add_argument("--base", dest="base_commit", required=True)
+    p_cut.add_argument("--audited-sha", required=True)
+    p_cut.add_argument("--truth-branch", default=None)
+    p_cut.add_argument("--audited-ref", default=None)
+    p_cut.add_argument("--format", choices=("text", "json"), default="json")
+
+    p_preserve = sub.add_parser(
+        "preserve",
+        help="Preserve apply/<N> under an immutable kept-apply ref without force-push.",
+    )
+    p_preserve.add_argument("--repo", type=Path, required=True)
+    p_preserve.add_argument("--change", dest="change_number", type=int, required=True)
+    p_preserve.add_argument("--apply-branch", default=None)
+    p_preserve.add_argument("--target-slot", type=int, default=None)
+    p_preserve.add_argument("--remote", default="origin")
+    p_preserve.add_argument("--format", choices=("text", "json"), default="json")
 
     p_round = sub.add_parser(
         "round", help="Launch one Author, Fixer, or Verifier Round."
@@ -2367,36 +3237,39 @@ def main(
     try:
         if args.command == "check":
             raw = _load_json_object(args.record_file)
-            subs = tuple(
-                SubsectionCheckSpec(
-                    path=str(item["path"]),
-                    operation=str(item.get("operation", "edit")),
-                    rename_to=item.get("rename_to"),
-                    expected_malleability=item.get("expected_malleability"),
-                    added_slugs=tuple(item.get("added_slugs", ())),
-                    removed_slugs=tuple(item.get("removed_slugs", ())),
-                    added_headings=tuple(item.get("added_headings", ())),
-                    removed_headings=tuple(item.get("removed_headings", ())),
-                    removed_lines=tuple(item.get("removed_lines", ())),
-                    context_lines=tuple(item.get("context_lines", ())),
-                    infrastructure_nodes=tuple(item.get("infrastructure_nodes", ())),
-                )
-                for item in raw.get("subsections", ())
-            )
-            record = ChangeApplicationRecord(
+            check_in = RebaseCheckInput(
                 change_id=str(raw["change_id"]),
+                change_number=int(raw["change_number"]),
                 base_commit=str(raw["base_commit"]),
-                record_revision=str(raw["record_revision"]),
-                audited_revision=str(raw["audited_revision"]),
-                reviewed_revision=raw.get("reviewed_revision"),
-                open_blockers=tuple(raw.get("open_blockers", ())),
-                blocking_builder_nodes=tuple(raw.get("blocking_builder_nodes", ())),
-                subsections=subs,
+                audited_sha=str(raw["audited_sha"]),
+                truth_branch=raw.get("truth_branch"),
+                apply_branch=raw.get("apply_branch"),
+                audited_ref=raw.get("audited_ref"),
+                open_blockers=tuple(str(b) for b in raw.get("open_blockers", ())),
+                default_branch=str(raw.get("default_branch", args.default_branch)),
             )
-            res_dict = run_application_check(
+            res_dict = run_rebase_check(
                 args.repo,
-                record=record,
-                default_branch=args.default_branch,
+                check_input=check_in,
+                runner=runner,
+            ).to_dict()
+        elif args.command == "cut":
+            res_dict = cut_application_branch(
+                args.repo,
+                change_number=args.change_number,
+                base_commit=args.base_commit,
+                audited_sha=args.audited_sha,
+                truth_branch=args.truth_branch,
+                audited_ref=args.audited_ref,
+                runner=runner,
+            ).to_dict()
+        elif args.command == "preserve":
+            res_dict = preserve_application_branch(
+                args.repo,
+                change_number=args.change_number,
+                apply_branch=args.apply_branch,
+                target_slot=args.target_slot,
+                remote=args.remote,
                 runner=runner,
             ).to_dict()
         elif args.command == "round":
@@ -2482,6 +3355,9 @@ def main(
                 merge_commit=raw.get("merge_commit"),
                 changeset_ref=raw.get("changeset_ref"),
                 position=raw.get("position"),
+                declared_files_gate=_parse_declared_files_gate(
+                    raw.get("declared_files_gate")
+                ),
             )
             res_dict = verify_close_conditions(
                 args.repo,
@@ -2590,6 +3466,10 @@ def main(
                         live_head_sha=mr_raw.get("live_head_sha"),
                         pr_state=str(mr_raw.get("pr_state", "OPEN")),
                         mergeable=bool(mr_raw.get("mergeable", True)),
+                        declared_files_gate=_parse_declared_files_gate(
+                            mr_raw.get("declared_files_gate")
+                            or raw.get("declared_files_gate")
+                        ),
                     ),
                     policy=policy,
                     unrelated_defects=defects,
