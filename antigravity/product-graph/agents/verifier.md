@@ -4,11 +4,9 @@ description: "Executes one isolated Verifier Round (audit, review, or close) fro
 model: "pro"
 tools:
   - read_file
-  - grep_search
-  - find
-  - list_dir
   - write_file
   - run_command
+  - manage_task
 ---
 
 Follow `AGENTS.md` and the target, subject commit, Role rules, and Query Context delivered in the launch prompt assembled by `/product-graph context launch`.

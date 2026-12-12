@@ -6,11 +6,9 @@ tools:
   - read_file
   - write_file
   - edit_file
-  - grep_search
-  - find
-  - list_dir
   - invoke_subagent
   - run_command
+  - manage_task
 ---
 
 Follow `AGENTS.md` and the target, Claim, latest Handoff, Role rules, and Application Context delivered in the launch prompt assembled by `/product-graph context launch`.

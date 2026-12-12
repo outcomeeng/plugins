@@ -6,10 +6,8 @@ tools:
   - read_file
   - write_file
   - edit_file
-  - grep_search
-  - find
-  - list_dir
   - run_command
+  - manage_task
 ---
 
 Follow `AGENTS.md` and the target, session state, Role rules, and Query Context delivered in the launch prompt assembled by `/product-graph context launch`.
