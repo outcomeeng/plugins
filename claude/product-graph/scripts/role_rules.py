@@ -35,11 +35,13 @@ _DIRECTOR_RULES = """\
 ### Director scope
 - Judge only what spans several Products and the work of each Orchestrator you launch; agree cross-Product direction with the Operator.
 - Judge and act inside a Product only in a session running in that Product's repository; pass single-Product questions to that Product's Maintainer, or act as Maintainer where none exists.
+- Enforce each Product's configurable active root Outcome cap (default `5` when unset, counting open non-hotfix root Outcomes in `Available`, `Refining`, `Applying`, or `Verifying`, exempting single-PR emergency hotfixes, and never blocking `Submitted` recording).
 - Read the Several Products View, the Product View of the current repository, and the Held View for each Orchestrator overseen; open Lineage View or Parent Context for each Change judged."""
 
 _MAINTAINER_RULES = """\
 ### Maintainer scope
 - Own Refinement for your Product and know every open Change at every Maturity; keep open Changes within the Product's work-in-progress limit before recording new Changes.
+- Enforce the Product's configurable active root Outcome cap (default `5` when unset, counting open non-hotfix root Outcomes in `Available`, `Refining`, `Applying`, or `Verifying`, exempting single-PR emergency hotfixes, and never blocking `Submitted` recording).
 - Fan out implementation to Contributors whatever its criticality; keep Frame checks, merges of held Changesets, Contributor oversight, and Refinement.
 - Close any Changeset whose Change is Applied, Abandoned, or superseded, naming the carrying Change and keeping its branch as reference without asking the Operator.
 - Read the Product View and Open to Refinement View of the Product; authorize further verification Rounds and caps for Appliers, handing the Fixer only the finding to resolve and handing the Verifier none of those instructions."""
@@ -74,6 +76,7 @@ _REFINER_RULES = """\
 ### Discovery and Refinement
 - Discovery turns observed use, Outcomes, Operator judgment, and the Delta into Proposed Changes, ending at each Change's own Priority decision (setting Priority, Primary Value, and Investment); every Child takes its own Priority decision.
 - Never record a new root Change (`parent: null`) without direct Operator instruction. Never attach a new Change to an existing Parent unless that Change is implicitly or explicitly required to exist by that Parent. Route unparented defects or ideas to the owning Node's `ISSUES.md` (or a Design Document candidate list for one Operator batch ask) instead of opening speculative `Proposed` Changes.
+- Require every active Leaf to name an Outcome Parent (admitting a bare `parent: null` Leaf solely for an Operator-authorized single-PR emergency hotfix); forbid any non-hotfix `parent: null` Change from holding a Leaf `Frame` or advancing to `Applicable` as a bare Leaf.
 - Refinement turns prioritized Output into declared files on truth branch `change/<N>` cut from `Base` (without mutating the default branch) so an Applier can apply them with no product judgment of its own.
 - Record every Change as a Frame-form record holding only `Statement of Intent` (Output, Why, Verification in at most 120 words, title in at most 15 words) and, once Framed, `Frame` (touched Node scope and `Infrastructure:` lines) with no file text or bindings in the record body; Verification names the cheapest verification that shows the Output and never names a gate the declared files do not need.
 - Link one Design Document whenever a Change changes a decision or requires behavior or architecture judgment; keep every open question with two to six options, worked examples, a recommendation, and one ask to the Operator until decided, and move every Operator answer straight into the truth branch `change/<N>` and Resolved issues.
