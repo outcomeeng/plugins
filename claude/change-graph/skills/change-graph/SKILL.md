@@ -49,10 +49,10 @@ The `design` command group uses the assets shipped under this skill directory:
 2. **Run the form check on a Frame-form Draft file.** Write the Change Draft as Markdown with YAML front matter and a Frame-form body (`## Statement of Intent` plus, once Framed, `## Frame` holding only Node scope and `Infrastructure:` lines with no file diffs or bindings) into `<scratch>/draft.md` and run (offline by default; pass `--check-store` to query the Change Store for Parent lookup and duplicate open Changes):
 
    ```bash
-   python3 "${CLAUDE_SKILL_DIR}/../../scripts/record.py" check --root <repo-root> --draft <scratch>/draft.md [--published <scratch>/published.md] [--operator-instruction <text> | --operator-instruction-file <scratch>/instruction.txt] [--parent-rationale <text> | --parent-rationale-file <scratch>/rationale.txt] [--parent-output <text> | --parent-output-file <scratch>/parent-output.txt] [--check-store] [--allow-duplicate]
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/record.py" check --root <repo-root> --draft <scratch>/draft.md [--published <scratch>/published.md] [--operator-instruction <text> | --operator-instruction-file <scratch>/instruction.txt] [--parent-rationale <text> | --parent-rationale-file <scratch>/rationale.txt] [--parent-output <text> | --parent-output-file <scratch>/parent-output.txt] [--check-store] [--allow-duplicate] [--emergency-hotfix]
    ```
 
-   - Result: JSON report listing zero findings on a valid Frame-form Draft (plus matched Parent `ref`, `title`, and `output` or `duplicate_check_partial` when `--check-store` runs) or rule-named findings including `root-change-authorization`, `parent-match-rationale`, and `duplicate-open-change`.
+   - Result: JSON report listing zero findings on a valid Frame-form Draft (plus matched Parent `ref`, `title`, and `output` or `duplicate_check_partial` when `--check-store` runs) or rule-named findings including `root-change-authorization`, `parent-match-rationale`, `duplicate-open-change`, and `outcome-parent-required` (refusing `--emergency-hotfix` on a Child, unflagged `- Emergency hotfix:` markers on creation, or `## Frame` on a non-hotfix `parent: null` Draft).
 
 ## record create
 
@@ -61,10 +61,10 @@ The `design` command group uses the assets shipped under this skill directory:
 2. **Record the new Frame-form Change through the Change Store.** Write the Frame-form Change Draft as Markdown with YAML front matter (all metadata keys including `design`, followed by `## Statement of Intent` with no file diffs or bindings) into `<scratch>/draft.md` and run:
 
    ```bash
-   python3 "${CLAUDE_SKILL_DIR}/../../scripts/record.py" record --root <repo-root> --draft <scratch>/draft.md [--operator-instruction <text> | --operator-instruction-file <scratch>/instruction.txt] [--parent-rationale <text> | --parent-rationale-file <scratch>/rationale.txt] [--allow-duplicate]
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/record.py" record --root <repo-root> --draft <scratch>/draft.md [--operator-instruction <text> | --operator-instruction-file <scratch>/instruction.txt] [--parent-rationale <text> | --parent-rationale-file <scratch>/rationale.txt] [--allow-duplicate] [--emergency-hotfix]
    ```
 
-   - Result: newly created Change record in the declared Change Store at `Proposed` / `Submitted` with `design` preserved (and matched Parent `ref`, `title`, and `output` for Children), or a refusal with zero store writes naming `root-change-authorization`, `parent-match-rationale`, or `duplicate-open-change`.
+   - Result: newly created Change record in the declared Change Store at `Proposed` / `Submitted` with `design` preserved (injecting `- Emergency hotfix: <citation>` inside `## Statement of Intent` when `--emergency-hotfix` is paired with `--operator-instruction`, and never blocked by `active_root_outcomes_limit`), or a refusal with zero store writes naming `root-change-authorization`, `parent-match-rationale`, `duplicate-open-change`, or `outcome-parent-required`.
 
 ## record publish
 
@@ -76,7 +76,7 @@ The `design` command group uses the assets shipped under this skill directory:
    python3 "${CLAUDE_SKILL_DIR}/../../scripts/record.py" publish --root <repo-root> --ref <change-ref> --expected-revision <revision> [--draft <scratch>/draft.md] [--design <url>] [--clear-design]
    ```
 
-   - Result: updated Frame-form Change record with stale-revision and Sliced-base guards enforced, preserving `base` on metadata-only or `design`-only writes.
+   - Result: updated Frame-form Change record with stale-revision, Sliced-base, and `outcome-parent-required` guards enforced on new-form body writes (refusing `## Frame` on a non-hotfix `parent: null` Change with zero store writes), preserving `base` on metadata-only or `design`-only writes.
 
 ## transition claim
 
@@ -124,7 +124,7 @@ The `design` command group uses the assets shipped under this skill directory:
    python3 "${CLAUDE_SKILL_DIR}/../../scripts/transitions.py" advance --repo <repo-root> --ref <change-ref> --to <maturity> --harness <harness> --session <session-id> [--reviewed <sha>] [--audited <sha> --audit-run <run-token>] --scratch-dir <scratch>
    ```
 
-   - Result: Maturity raised while `design` remains unchanged: advancing a held `Refining` Leaf to `Applicable` moves Lifecycle to `Applying` while an unheld `Available` Leaf stays `Available` (and advances below `Applicable` keep `Refining`); advancing a Leaf to `Sliced` verifies `--reviewed <sha>` against `change/<N>` on `origin` and pushes immutable `refs/changes/<N>/reviewed/<k>`; advancing a Leaf to `Applicable` verifies `--audit-run <run-token>` (`approved`, 0 findings via `spx verification run list --change <change-ref>`) and `--audited <sha>` against `change/<N>` on `origin` and pushes immutable `refs/changes/<N>/audited/<k>`; refuses `Framed` without Priority/Primary Value/Investment or `Applicable` on a Parent.
+   - Result: Maturity raised while `design` remains unchanged: advancing a held `Refining` Leaf to `Applicable` moves Lifecycle to `Applying` while an unheld `Available` Leaf stays `Available` (and advances below `Applicable` keep `Refining`); advancing a Leaf to `Sliced` verifies `--reviewed <sha>` against `change/<N>` on `origin` and pushes immutable `refs/changes/<N>/reviewed/<k>`; advancing a Leaf to `Applicable` verifies `--audit-run <run-token>` (`approved`, 0 findings via `spx verification run list --change <change-ref>`) and `--audited <sha>` against `change/<N>` on `origin` and pushes immutable `refs/changes/<N>/audited/<k>`; refuses `Framed` without Priority/Primary Value/Investment, `Applicable` on a Parent (`parent_not_applicable`), or `Sliced`/`Applicable` on a non-hotfix bare root with zero Children (`outcome_parent_required`, while keeping `Proposed -> Framed` open so an Outcome Parent can enter `Framed` before slicing Children).
 
 ## transition lower
 
@@ -169,10 +169,10 @@ The `design` command group uses the assets shipped under this skill directory:
 2. **Write the Priority decision without a Transition comment.** Run:
 
    ```bash
-   python3 "${CLAUDE_SKILL_DIR}/../../scripts/transitions.py" decide --repo <repo-root> --ref <change-ref> --priority <priority> --primary-value <value> --investment <investment> --scratch-dir <scratch>
+   python3 "${CLAUDE_SKILL_DIR}/../../scripts/transitions.py" decide --repo <repo-root> --ref <change-ref> --priority <priority> --primary-value <value> --investment <investment> [--shared-config <path>] [--org-config <path>] --scratch-dir <scratch>
    ```
 
-   - Result: `priority`, `primary_value`, `investment`, and Lifecycle set on a `Submitted` Change without posting a Transition comment while keeping `base`, `design`, and holder unchanged — writing `Available` when unheld, `Refining` when held below `Applicable`, and `Applying` when held at `Applicable` (refusing on any non-`Submitted` Change with `not_submitted`).
+   - Result: `priority`, `primary_value`, `investment`, and Lifecycle set on a `Submitted` Change without posting a Transition comment while keeping `base`, `design`, and holder unchanged — writing `Available` when unheld, `Refining` when held below `Applicable`, and `Applying` when held at `Applicable`; enforces per-Product `active_root_outcomes_limit` from layered `orchestration.toml` (default `5` when unset) on non-hotfix root Outcomes, refusing with `active_root_outcomes_limit_exceeded` at cap (or `invalid_orchestration_config` / `partial_read`) while exempting Children and single-PR emergency hotfixes, and refuses any non-`Submitted` Change with `not_submitted`.
 
 ## transition lifecycle
 

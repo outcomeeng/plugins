@@ -7,6 +7,7 @@ import importlib.util
 import json
 import re
 import sys
+import tomllib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
@@ -30,6 +31,7 @@ def _load_sibling(stem: str) -> Any:
 
 
 if TYPE_CHECKING:
+    from record import has_emergency_hotfix_marker
     from runtime import CommandRunner, default_runner
     from store import (
         INVESTMENTS,
@@ -42,6 +44,8 @@ if TYPE_CHECKING:
         open_store,
     )
 else:
+    _rec = _load_sibling("record")
+    has_emergency_hotfix_marker = _rec.has_emergency_hotfix_marker
     _rt = _load_sibling("runtime")
     CommandRunner = _rt.CommandRunner
     default_runner = _rt.default_runner
@@ -56,6 +60,10 @@ else:
     open_store = _st.open_store
 
 TERMINAL_LIFECYCLES: Final[frozenset[str]] = frozenset({"Applied", "Abandoned"})
+ACTIVE_ROOT_OUTCOME_LIFECYCLES: Final[frozenset[str]] = frozenset(
+    {"Available", "Refining", "Applying", "Verifying"}
+)
+DEFAULT_ACTIVE_ROOT_OUTCOMES_LIMIT: Final = 5
 FORBIDDEN_DELEGATE_KEYS: Final[frozenset[str]] = frozenset(
     {
         "delegate",
@@ -199,6 +207,162 @@ def is_none_declarations_leaf(body: str) -> bool:
     if not non_empty:
         return False
     return _NONE_LINE_RE.match(non_empty[0]) is not None
+
+
+def _load_toml_config(path: Path | None, *, layer: str) -> dict[str, Any] | None:
+    if path is None or not path.is_file():
+        return None
+    try:
+        parsed = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise TransitionOperationError(
+            "invalid_orchestration_config",
+            f"failed to parse {layer} orchestration.toml ({path}): {exc}",
+            detail={"layer": layer, "path": str(path)},
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise TransitionOperationError(
+            "invalid_orchestration_config",
+            f"{layer} orchestration.toml ({path}) must parse to a TOML table",
+            detail={"layer": layer, "path": str(path)},
+        )
+    return parsed
+
+
+def _validate_positive_limit(value: Any, *, layer: str, path: Path) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise TransitionOperationError(
+            "invalid_orchestration_config",
+            f"active_root_outcomes_limit in {layer} ({path}) must be a positive integer >= 1, got {value!r}",
+            detail={"layer": layer, "path": str(path), "value": value},
+        )
+    return int(value)
+
+
+def _product_entry_matches(entry: Mapping[str, Any], product: str) -> bool:
+    target = product.strip().lower()
+    if not target:
+        return False
+    for key in ("name", "directory", "repository"):
+        raw = entry.get(key)
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        cand = raw.strip().lower()
+        if cand == target:
+            return True
+        if key == "repository" and "/" in cand and cand.rsplit("/", 1)[1] == target:
+            return True
+        if key == "directory" and Path(cand).name.lower() == target:
+            return True
+    return False
+
+
+def resolve_active_root_outcomes_limit(
+    product: str,
+    *,
+    shared_config_path: Path | None = None,
+    org_config_path: Path | None = None,
+) -> dict[str, Any]:
+    """Resolve active_root_outcomes_limit across layered orchestration.toml files with built-in default 5."""
+    limit = DEFAULT_ACTIVE_ROOT_OUTCOMES_LIMIT
+    source = "default"
+    config_path: str | None = None
+
+    shared_data = _load_toml_config(shared_config_path, layer="shared")
+    if shared_data is not None and shared_config_path is not None:
+        cg = shared_data.get("change_graph")
+        if cg is not None:
+            if not isinstance(cg, Mapping):
+                raise TransitionOperationError(
+                    "invalid_orchestration_config",
+                    f"[change_graph] in shared ({shared_config_path}) must be a table",
+                    detail={"layer": "shared", "path": str(shared_config_path)},
+                )
+            if "active_root_outcomes_limit" in cg:
+                limit = _validate_positive_limit(
+                    cg["active_root_outcomes_limit"],
+                    layer="shared",
+                    path=shared_config_path,
+                )
+                source = "shared"
+                config_path = str(shared_config_path)
+
+    org_data = _load_toml_config(org_config_path, layer="org")
+    if org_data is not None and org_config_path is not None:
+        cg = org_data.get("change_graph")
+        if cg is not None:
+            if not isinstance(cg, Mapping):
+                raise TransitionOperationError(
+                    "invalid_orchestration_config",
+                    f"[change_graph] in org ({org_config_path}) must be a table",
+                    detail={"layer": "org", "path": str(org_config_path)},
+                )
+            if "active_root_outcomes_limit" in cg:
+                limit = _validate_positive_limit(
+                    cg["active_root_outcomes_limit"],
+                    layer="org",
+                    path=org_config_path,
+                )
+                source = "org"
+                config_path = str(org_config_path)
+        products = org_data.get("products")
+        if products is not None:
+            if not isinstance(products, list):
+                raise TransitionOperationError(
+                    "invalid_orchestration_config",
+                    f"[[products]] in org ({org_config_path}) must be an array of tables",
+                    detail={"layer": "org", "path": str(org_config_path)},
+                )
+            matched_product_limits = 0
+            for entry in products:
+                if (
+                    isinstance(entry, Mapping)
+                    and _product_entry_matches(entry, product)
+                    and "active_root_outcomes_limit" in entry
+                ):
+                    matched_product_limits += 1
+                    if matched_product_limits > 1:
+                        raise TransitionOperationError(
+                            "invalid_orchestration_config",
+                            f"multiple [[products]] entries match {product!r} in {org_config_path}",
+                            detail={"layer": "product", "path": str(org_config_path)},
+                        )
+                    limit = _validate_positive_limit(
+                        entry["active_root_outcomes_limit"],
+                        layer="product",
+                        path=org_config_path,
+                    )
+                    source = "product"
+                    config_path = str(org_config_path)
+
+    return {
+        "limit": limit,
+        "source": source,
+        "config_path": config_path,
+    }
+
+
+def _discover_org_config_path(repo: Path | None, store: ChangeStore) -> Path | None:
+    if repo is not None:
+        resolved = repo.resolve()
+        for parent in (resolved, *resolved.parents):
+            candidate = parent / "changes" / "orchestration.toml"
+            if candidate.is_file():
+                return candidate
+    repo_slug = getattr(store, "repository", None)
+    if isinstance(repo_slug, str) and "/" in repo_slug:
+        org = repo_slug.split("/", 1)[0].strip()
+        if org:
+            home_org = (
+                Path.home()
+                / ".config"
+                / "engineering.outcome"
+                / org
+                / "orchestration.toml"
+            )
+            if home_org.is_file():
+                return home_org
+    return None
 
 
 def _format_yaml_scalar(value: str) -> str:
@@ -1011,6 +1175,21 @@ def apply_transition(
                 f"Parent Change {ref} binds no branch head",
                 detail={"ref": ref},
             )
+        is_bare_non_hotfix_root = (
+            not is_parent
+            and record.get("parent") is None
+            and not has_emergency_hotfix_marker(str(record.get("body") or ""))
+        )
+        if target_maturity in ("Sliced", "Applicable") and is_bare_non_hotfix_root:
+            raise TransitionOperationError(
+                "outcome_parent_required",
+                (
+                    f"non-hotfix bare root Change {ref} cannot advance to {target_maturity} "
+                    "without an Outcome Parent or Children; slice Children under it or "
+                    "authorize a single-PR emergency hotfix"
+                ),
+                detail={"ref": ref, "target_maturity": target_maturity},
+            )
         if tgt_idx >= MATURITIES.index("Framed"):
             missing_priority = [
                 key
@@ -1309,6 +1488,8 @@ def decide_change(
     priority: str,
     primary_value: str,
     investment: str,
+    shared_config_path: Path | None = None,
+    org_config_path: Path | None = None,
     extra_keys: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Record a decision to work on a Submitted Change without writing a Transition comment."""
@@ -1342,6 +1523,55 @@ def decide_change(
             f"decide runs only on a Submitted Change, got Lifecycle {cur_lifecycle!r}",
             detail={"ref": ref, "lifecycle": cur_lifecycle},
         )
+
+    is_non_hotfix_root = record.get("parent") is None and not has_emergency_hotfix_marker(
+        str(record.get("body") or "")
+    )
+    if is_non_hotfix_root:
+        product = str(record.get("product") or "")
+        cap = resolve_active_root_outcomes_limit(
+            product,
+            shared_config_path=shared_config_path,
+            org_config_path=org_config_path,
+        )
+        listed = store.list_records(
+            product=product,
+            lifecycle=sorted(ACTIVE_ROOT_OUTCOME_LIFECYCLES),
+        )
+        if listed.get("partial"):
+            raise TransitionOperationError(
+                "partial_read",
+                f"active root Outcome listing for {product!r} was partial; refusing decide on {ref}",
+                detail={"ref": ref, "product": product},
+            )
+        active_roots = [
+            str(item.get("ref") or "")
+            for item in listed.get("records", [])
+            if isinstance(item, Mapping)
+            and str(item.get("ref") or "") != ref
+            and item.get("product") == product
+            and item.get("parent") is None
+            and item.get("lifecycle") in ACTIVE_ROOT_OUTCOME_LIFECYCLES
+            and not has_emergency_hotfix_marker(str(item.get("body") or ""))
+        ]
+        if len(active_roots) >= cap["limit"]:
+            raise TransitionOperationError(
+                "active_root_outcomes_limit_exceeded",
+                (
+                    f"Product {product!r} already has {len(active_roots)} active non-hotfix root "
+                    f"Outcome(s) at limit {cap['limit']} (source: {cap['source']}): "
+                    f"{', '.join(active_roots)}"
+                ),
+                detail={
+                    "ref": ref,
+                    "product": product,
+                    "active_roots": active_roots,
+                    "count": len(active_roots),
+                    "limit": cap["limit"],
+                    "source": cap["source"],
+                    "config_path": cap["config_path"],
+                },
+            )
 
     if record.get("holder"):
         target_lifecycle = "Applying" if cur_maturity == "Applicable" else "Refining"
@@ -1478,6 +1708,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_decide.add_argument("--priority", required=True)
     p_decide.add_argument("--primary-value", required=True)
     p_decide.add_argument("--investment", required=True)
+    p_decide.add_argument("--shared-config", type=Path, default=None)
+    p_decide.add_argument("--org-config", type=Path, default=None)
 
     p_lifecycle = sub.add_parser("lifecycle")
     _add_common(p_lifecycle)
@@ -1505,12 +1737,29 @@ def main(
         )
         cmd = str(args.command)
         if cmd == "decide":
+            shared_cfg = (
+                args.shared_config
+                if args.shared_config is not None
+                else (
+                    Path.home()
+                    / ".config"
+                    / "engineering.outcome"
+                    / "orchestration.toml"
+                )
+            )
+            org_cfg = (
+                args.org_config
+                if args.org_config is not None
+                else _discover_org_config_path(args.repo, active_store)
+            )
             result = decide_change(
                 active_store,
                 args.ref,
                 priority=args.priority,
                 primary_value=args.primary_value,
                 investment=args.investment,
+                shared_config_path=shared_cfg,
+                org_config_path=org_cfg,
             )
         elif cmd == "lifecycle":
             result = set_lifecycle(

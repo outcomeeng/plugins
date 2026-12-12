@@ -84,6 +84,7 @@ DUPLICATE_MIN_SHARED_TOKENS: Final = 2
 INTENT_SECTION: Final = "Statement of Intent"
 FRAME_SECTION: Final = "Frame"
 OLD_FORM_SECTION: Final = "Declarations"
+EMERGENCY_HOTFIX_PREFIX: Final = "- Emergency hotfix:"
 BASE_BOUND_MATURITIES: Final[frozenset[str]] = frozenset({"Sliced", "Applicable"})
 
 _TOKEN_RE: Final = re.compile(r"[a-z0-9]+")
@@ -771,18 +772,107 @@ def _check_frame(
     return findings, len(nodes)
 
 
+def _intent_bullet_lines(body: str) -> list[str]:
+    """Return stripped bullet lines outside fences inside ## Statement of Intent."""
+    for name, sec_lines in _extract_sections(body):
+        if name != INTENT_SECTION:
+            continue
+        outside, _ = _outside_fences(sec_lines)
+        return [line.strip() for line in outside if line.strip().startswith("- ")]
+    return []
+
+
+def _emergency_hotfix_lines(body: str) -> list[str]:
+    """Return all stripped - Emergency hotfix: lines outside fences inside ## Statement of Intent."""
+    return [
+        line
+        for line in _intent_bullet_lines(body)
+        if line.startswith(EMERGENCY_HOTFIX_PREFIX)
+    ]
+
+
+def _has_emergency_hotfix_line(body: str) -> bool:
+    """Return True when ## Statement of Intent carries any - Emergency hotfix: bullet."""
+    return bool(_emergency_hotfix_lines(body))
+
+
+def has_emergency_hotfix_marker(body: str) -> bool:
+    """Return True when ## Statement of Intent carries a non-empty - Emergency hotfix: citation."""
+    for line in _intent_bullet_lines(body):
+        if (
+            line.startswith(EMERGENCY_HOTFIX_PREFIX)
+            and line[len(EMERGENCY_HOTFIX_PREFIX) :].strip()
+        ):
+            return True
+    return False
+
+
+def _inject_emergency_hotfix_marker(body: str, citation: str) -> str:
+    """Insert - Emergency hotfix: <citation> at the end of ## Statement of Intent when absent."""
+    if _has_emergency_hotfix_line(body):
+        return body
+    clean_citation = " ".join(citation.strip().splitlines()).strip()
+    if not clean_citation:
+        return body
+    marker_line = f"{EMERGENCY_HOTFIX_PREFIX} {clean_citation}"
+    lines = body.splitlines()
+    fence: str | None = None
+    in_intent = False
+    insert_after: int | None = None
+    for idx, line in enumerate(lines):
+        if fence is None:
+            open_match = _FENCE_OPEN_RE.match(line)
+            if open_match:
+                fence = open_match.group("fence")
+                continue
+            if line.startswith("## ") and not line.startswith("### "):
+                heading = line[3:].strip()
+                if in_intent:
+                    break
+                if heading == INTENT_SECTION:
+                    in_intent = True
+                    insert_after = idx
+                continue
+            if in_intent and line.strip():
+                insert_after = idx
+        elif line.strip().startswith(fence[0] * len(fence)) and set(line.strip()) == {
+            fence[0]
+        }:
+            fence = None
+    if insert_after is None:
+        return body
+    updated = [*lines[: insert_after + 1], marker_line, *lines[insert_after + 1 :]]
+    result = "\n".join(updated)
+    if body.endswith("\n"):
+        result += "\n"
+    return result
+
+
 def _check_intent(lines: Sequence[str]) -> list[FormFinding]:
     findings: list[FormFinding] = []
     items = [line.strip() for line in lines if line.strip().startswith("- ")]
+    hotfix_items = [item for item in items if item.startswith(EMERGENCY_HOTFIX_PREFIX)]
+    core_items = [item for item in items if not item.startswith(EMERGENCY_HOTFIX_PREFIX)]
     prefixes = ("- Output:", "- Why:", "- Verification:")
-    if len(items) != len(prefixes) or not all(
-        item.startswith(prefix) for item, prefix in zip(items, prefixes, strict=True)
+    if len(core_items) != len(prefixes) or not all(
+        item.startswith(prefix)
+        for item, prefix in zip(core_items, prefixes, strict=True)
     ):
         findings.append(
             FormFinding(
                 rule="statement-of-intent",
                 location=INTENT_SECTION,
                 detail="Statement of Intent must list - Output:, - Why:, and - Verification: in order",
+            )
+        )
+    if len(hotfix_items) > 1 or any(
+        not item[len(EMERGENCY_HOTFIX_PREFIX) :].strip() for item in hotfix_items
+    ):
+        findings.append(
+            FormFinding(
+                rule="statement-of-intent",
+                location=INTENT_SECTION,
+                detail="Statement of Intent admits at most one non-empty - Emergency hotfix: <citation> bullet",
             )
         )
     word_count = len(" ".join(lines).split())
@@ -874,6 +964,20 @@ def _check_body(
             )
     frame_nodes = 0
     if FRAME_SECTION in by_name:
+        if draft.metadata.get("parent") is None and not has_emergency_hotfix_marker(
+            draft.body
+        ):
+            findings.append(
+                FormFinding(
+                    rule="outcome-parent-required",
+                    location=FRAME_SECTION,
+                    detail=(
+                        "outcome-parent-required: a root Change (parent: null) cannot hold ## Frame "
+                        "unless authorized as a single-PR emergency hotfix carrying "
+                        "- Emergency hotfix: <citation> in ## Statement of Intent"
+                    ),
+                )
+            )
         frame_findings, frame_nodes = _check_frame(frame_lines, draft.metadata)
         findings.extend(frame_findings)
     return findings, frame_nodes
@@ -1202,6 +1306,40 @@ def _check_root_change_authorization(
     ]
 
 
+def _check_emergency_hotfix_pairing(
+    body: str,
+    *,
+    parent: object,
+    emergency_hotfix: bool,
+) -> list[FormFinding]:
+    has_marker = _has_emergency_hotfix_line(body)
+    if parent is not None:
+        if emergency_hotfix or has_marker:
+            return [
+                FormFinding(
+                    rule="outcome-parent-required",
+                    location="front-matter.parent",
+                    detail=(
+                        "outcome-parent-required: --emergency-hotfix and - Emergency hotfix: "
+                        "markers are admitted only on root Changes (parent: null), never on Child Changes"
+                    ),
+                )
+            ]
+        return []
+    if has_marker and not emergency_hotfix:
+        return [
+            FormFinding(
+                rule="outcome-parent-required",
+                location=INTENT_SECTION,
+                detail=(
+                    "outcome-parent-required: a root Draft carrying - Emergency hotfix: "
+                    "on creation requires --emergency-hotfix"
+                ),
+            )
+        ]
+    return []
+
+
 def _check_parent_match_rationale(
     parent_ref: str,
     *,
@@ -1376,18 +1514,34 @@ def check_draft(
     parent_output: str | None = None,
     store: ChangeStore | None = None,
     allow_duplicate: bool = False,
+    emergency_hotfix: bool = False,
     runner: CommandRunner = default_runner,
 ) -> FormCheckResult:
     """Run standard form check plus creation-only guards on new Proposed Drafts."""
     del repo_root, dated_history_globs, runner
+    maturity = draft.metadata.get("maturity")
+    is_new_proposed = published_draft is None and maturity in (None, "Proposed")
+    parent = draft.metadata.get("parent")
+    effective_draft = draft
+    if (
+        is_new_proposed
+        and emergency_hotfix
+        and parent is None
+        and isinstance(operator_instruction, str)
+        and operator_instruction.strip()
+        and not _has_emergency_hotfix_line(draft.body)
+    ):
+        effective_draft = ChangeDraft(
+            metadata=draft.metadata,
+            body=_inject_emergency_hotfix_marker(draft.body, operator_instruction),
+        )
+
     result = check_form(
-        draft,
+        effective_draft,
         body_size_limit=body_size_limit,
     )
     if any(item.rule == "old-form" for item in result.findings):
         return result
-    maturity = draft.metadata.get("maturity")
-    is_new_proposed = published_draft is None and maturity in (None, "Proposed")
     if not is_new_proposed:
         return result
 
@@ -1395,10 +1549,23 @@ def check_draft(
     matched_parent: dict[str, str] | None = None
     duplicate_check_partial = False
 
-    parent = draft.metadata.get("parent")
     if parent is None:
         findings.extend(_check_root_change_authorization(operator_instruction))
+        findings.extend(
+            _check_emergency_hotfix_pairing(
+                effective_draft.body,
+                parent=None,
+                emergency_hotfix=emergency_hotfix,
+            )
+        )
     elif isinstance(parent, str) and CHANGE_REF_RE.fullmatch(parent):
+        findings.extend(
+            _check_emergency_hotfix_pairing(
+                effective_draft.body,
+                parent=parent,
+                emergency_hotfix=emergency_hotfix,
+            )
+        )
         parent_findings, matched_parent = _check_parent_match_rationale(
             parent,
             parent_rationale=parent_rationale,
@@ -1409,7 +1576,7 @@ def check_draft(
 
     if store is not None:
         dup_findings, duplicate_check_partial = _check_duplicate_open_change(
-            draft,
+            effective_draft,
             store=store,
             allow_duplicate=allow_duplicate,
         )
@@ -1435,6 +1602,7 @@ def record_new_change(
     operator_instruction: str | None = None,
     parent_rationale: str | None = None,
     allow_duplicate: bool = False,
+    emergency_hotfix: bool = False,
     dated_history_globs: Sequence[str] = (),
     runner: CommandRunner = default_runner,
 ) -> dict[str, Any]:
@@ -1457,9 +1625,21 @@ def record_new_change(
     normalized_meta = dict(draft.metadata)
     normalized_meta["maturity"] = "Proposed"
     normalized_meta["lifecycle"] = "Submitted"
-    normalized_draft = ChangeDraft(metadata=normalized_meta, body=draft.body)
+    normalized_body = draft.body
+    parent = normalized_meta.get("parent")
+    if (
+        parent is None
+        and emergency_hotfix
+        and isinstance(operator_instruction, str)
+        and operator_instruction.strip()
+        and not _has_emergency_hotfix_line(normalized_body)
+    ):
+        normalized_body = _inject_emergency_hotfix_marker(
+            normalized_body, operator_instruction
+        )
+    normalized_draft = ChangeDraft(metadata=normalized_meta, body=normalized_body)
 
-    # 2. standard check_form rules
+    # 2. standard check_form rules (including outcome-parent-required for ## Frame on non-hotfix roots)
     check = check_form(
         normalized_draft,
         body_size_limit=store.body_size_limit,
@@ -1471,9 +1651,8 @@ def record_new_change(
             findings=check.findings,
         )
 
-    # 3. root-change-authorization (parent is None) or parent-match-rationale (parent is not None)
+    # 3. root-change-authorization (+ emergency-hotfix pairing) or parent-match-rationale (+ Child hotfix refusal)
     matched_parent: dict[str, str] | None = None
-    parent = normalized_meta.get("parent")
     if parent is None:
         root_findings = _check_root_change_authorization(operator_instruction)
         if root_findings:
@@ -1482,7 +1661,29 @@ def record_new_change(
                 root_findings[0].detail,
                 findings=root_findings,
             )
+        hotfix_findings = _check_emergency_hotfix_pairing(
+            normalized_draft.body,
+            parent=None,
+            emergency_hotfix=emergency_hotfix,
+        )
+        if hotfix_findings:
+            raise RecordOperationError(
+                "outcome-parent-required",
+                hotfix_findings[0].detail,
+                findings=hotfix_findings,
+            )
     else:
+        hotfix_findings = _check_emergency_hotfix_pairing(
+            normalized_draft.body,
+            parent=parent,
+            emergency_hotfix=emergency_hotfix,
+        )
+        if hotfix_findings:
+            raise RecordOperationError(
+                "outcome-parent-required",
+                hotfix_findings[0].detail,
+                findings=hotfix_findings,
+            )
         parent_findings, matched_parent = _check_parent_match_rationale(
             str(parent),
             parent_rationale=parent_rationale,
@@ -1623,6 +1824,36 @@ def publish_change_revision(
         check_draft = ChangeDraft(metadata=merged, body=str(target_body))
         body_findings, _ = _check_body(check_draft, store.body_size_limit)
         findings.extend(body_findings)
+        stored_hotfix_lines = _emergency_hotfix_lines(str(current.get("body") or ""))
+        new_hotfix_lines = _emergency_hotfix_lines(str(target_body))
+        if merged.get("parent") is not None and new_hotfix_lines:
+            findings.append(
+                FormFinding(
+                    rule="outcome-parent-required",
+                    location="front-matter.parent",
+                    detail=(
+                        "outcome-parent-required: Child Changes cannot carry "
+                        "- Emergency hotfix: markers"
+                    ),
+                )
+            )
+        elif (
+            merged.get("parent") is None
+            and new_hotfix_lines
+            and new_hotfix_lines != stored_hotfix_lines
+        ):
+            findings.append(
+                FormFinding(
+                    rule="outcome-parent-required",
+                    location=INTENT_SECTION,
+                    detail=(
+                        "outcome-parent-required: cannot add or alter "
+                        "- Emergency hotfix: via publish; authorize single-PR "
+                        "emergency hotfixes at record creation with "
+                        "--emergency-hotfix and --operator-instruction"
+                    ),
+                )
+            )
         sections = {name for name, _ in _extract_sections(check_draft.body)}
         if (
             repo_root is not None
@@ -1696,6 +1927,7 @@ def main(
     check_p.add_argument("--parent-output-file", type=Path, default=None)
     check_p.add_argument("--check-store", action="store_true")
     check_p.add_argument("--allow-duplicate", action="store_true")
+    check_p.add_argument("--emergency-hotfix", action="store_true")
 
     rec_p = subparsers.add_parser("record", help="Record a new Proposed Change.")
     rec_p.add_argument("--root", type=Path, required=True)
@@ -1708,6 +1940,7 @@ def main(
     rec_p.add_argument("--parent-rationale", type=str, default=None)
     rec_p.add_argument("--parent-rationale-file", type=Path, default=None)
     rec_p.add_argument("--allow-duplicate", action="store_true")
+    rec_p.add_argument("--emergency-hotfix", action="store_true")
 
     pub_p = subparsers.add_parser("publish", help="Publish a revision of a Change.")
     pub_p.add_argument("--root", type=Path, required=True)
@@ -1751,6 +1984,7 @@ def main(
                 ),
                 store=active_store,
                 allow_duplicate=args.allow_duplicate,
+                emergency_hotfix=args.emergency_hotfix,
                 runner=runner,
             )
             print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
@@ -1775,6 +2009,7 @@ def main(
                     args.parent_rationale, args.parent_rationale_file
                 ),
                 allow_duplicate=args.allow_duplicate,
+                emergency_hotfix=args.emergency_hotfix,
                 runner=runner,
             )
             print(json.dumps(output, indent=2, sort_keys=True))
