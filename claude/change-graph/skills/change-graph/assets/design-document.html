@@ -23,29 +23,39 @@
       font-family: var(--font-sans);
       font-size: var(--text-base);
       line-height: var(--text-base--line-height);
+      font-variation-settings: "FLAR" 0;
     }
     ::selection {
       background: var(--selection-bg);
     }
+    :focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 2px;
+      border-radius: var(--radius-sm);
+    }
     .page {
-      max-width: 60%;
+      max-width: 56rem;
       margin: 0 auto;
-      padding: var(--space-10) var(--space-4) var(--space-16);
+      padding: var(--space-8) var(--space-4) var(--space-16);
     }
     .topbar {
       display: flex;
-      justify-content: space-between;
       align-items: center;
       gap: var(--space-3);
       color: var(--muted-foreground);
       font-size: var(--text-sm);
-      margin-bottom: var(--space-8);
+      min-height: var(--space-8);
+      margin-bottom: var(--space-6);
+    }
+    .topbar #themeBtn {
+      margin-left: auto;
     }
     .btn-ghost {
       font: inherit;
+      font-size: var(--text-sm);
       color: var(--text-secondary);
       background: transparent;
-      border: var(--surface-border-width) solid var(--border);
+      border: 1px solid var(--border);
       border-radius: var(--radius-md);
       padding: var(--space-1) var(--space-3);
       cursor: pointer;
@@ -55,7 +65,8 @@
       background: var(--overlay-hover);
     }
     .btn-ghost:disabled {
-      opacity: 0.4;
+      color: var(--text-disabled);
+      border-color: var(--border-subtle);
       cursor: default;
       background: transparent;
     }
@@ -66,58 +77,84 @@
     }
     h1 {
       font-size: var(--text-3xl);
+      line-height: 1.1;
       font-weight: var(--text-3xl--font-weight);
-      line-height: var(--text-3xl--line-height);
+      letter-spacing: -0.02em;
       font-variation-settings: "FLAR" var(--flar-display);
     }
     h2 {
       font-size: var(--text-xl);
+      line-height: 1.25;
       font-weight: var(--text-xl--font-weight);
-      line-height: var(--text-xl--line-height);
+      letter-spacing: -0.01em;
+      font-variation-settings: "FLAR" var(--flar-display);
     }
     h3 {
-      font-size: var(--text-lg);
-      font-weight: var(--text-lg--font-weight);
-      line-height: var(--text-lg--line-height);
+      font-size: var(--text-base);
+      line-height: 1.4;
+      font-weight: 600;
     }
     p {
       margin: 0 0 var(--space-4);
       overflow-wrap: anywhere;
     }
-    .meta {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: var(--space-2) var(--space-3);
-      margin: var(--space-4) 0 var(--space-6);
+    /* One label voice for every key: small, light, uppercase, tracked. */
+    .meta dt, .issue-count, .option .rec, .example .k, .decide h3 {
+      font-family: var(--font-sans);
       font-size: var(--text-sm);
-      color: var(--text-secondary);
+      font-weight: 300;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted-foreground);
+      font-variation-settings: "FLAR" 0;
     }
-    .chip {
-      display: inline-block;
-      padding: var(--space-1) var(--space-3);
-      border-radius: var(--radius-xl);
-      border: var(--surface-border-width) solid var(--border);
-      color: var(--text-secondary);
-      background: var(--card);
-      text-decoration: none;
+    .meta {
+      margin: var(--space-5) 0 var(--space-6);
+      font-size: var(--text-sm);
+      line-height: 1.4;
     }
-    .chip.state {
-      background: var(--accent);
-      border-color: var(--accent);
-      color: var(--accent-foreground);
-      font-weight: var(--text-lg--font-weight);
+    .meta dl {
+      display: grid;
+      grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr);
+      align-items: baseline;
+      margin: 0;
+      border-top: 1px solid var(--border-subtle);
+    }
+    .meta dt, .meta dd {
+      margin: 0;
+      padding: var(--space-1) var(--space-3) var(--space-1) 0;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .meta dd {
+      color: var(--foreground);
+      padding-right: var(--space-6);
+      overflow-wrap: anywhere;
+    }
+    .meta dd.state {
+      font-weight: 600;
+    }
+    .meta dd a {
+      color: var(--accent);
+      text-decoration: underline;
+      text-decoration-color: currentColor;
+      text-underline-offset: 2px;
+    }
+    @media (max-width: 600px) {
+      .meta dl {
+        grid-template-columns: max-content minmax(0, 1fr);
+      }
     }
     .objective {
       font-size: var(--text-lg);
-      line-height: var(--text-lg--line-height);
+      line-height: 1.5;
       color: var(--text-secondary);
+      max-width: 68ch;
       margin-bottom: var(--space-8);
     }
     a {
       color: inherit;
       text-decoration-color: var(--border);
-      text-underline-offset: var(--space-1);
+      text-underline-offset: 3px;
     }
     a:hover {
       text-decoration-color: currentColor;
@@ -125,115 +162,182 @@
     code {
       font-family: var(--font-mono);
       font-size: var(--text-sm);
-      background: var(--card);
-      border: var(--surface-border-width) solid var(--border-subtle);
+      background: var(--overlay-hover);
       border-radius: var(--radius-sm);
-      padding: 0 var(--space-1);
+      padding: 0.05em 0.3em;
       overflow-wrap: anywhere;
     }
     pre {
       font-family: var(--font-mono);
       font-size: var(--text-sm);
-      background: var(--card);
-      border: var(--surface-border-width) solid var(--border-subtle);
+      background: var(--overlay-hover);
       border-radius: var(--radius-md);
       padding: var(--space-4);
       overflow-x: auto;
       color: var(--foreground);
-      line-height: var(--text-sm--line-height);
+      line-height: 1.5;
+    }
+    pre code {
+      background: none;
+      padding: 0;
     }
 
     .issue {
       background: var(--card);
-      border: var(--surface-border-width) solid var(--border);
+      border: 1px solid var(--border-subtle);
       border-radius: var(--radius-lg);
       padding: var(--space-6);
       min-width: 0;
       overflow-wrap: anywhere;
     }
-    .issues {
+    .issue-tabs {
+      margin: 0 0 var(--space-6);
+      border-top: 1px solid var(--border-subtle);
+      font-size: var(--text-sm);
+      line-height: 1.4;
+    }
+    .issue-tab {
       display: grid;
-      grid-template-columns: minmax(0, 1fr);
-      gap: var(--space-6);
+      grid-template-columns: 2ch minmax(0, 1fr) 20%;
+      gap: var(--space-3);
+      align-items: baseline;
+      width: 100%;
+      text-align: left;
+      font: inherit;
+      color: var(--text-secondary);
+      background: transparent;
+      border: 0;
+      border-bottom: 1px solid var(--border-subtle);
+      border-radius: 0;
+      padding: var(--space-2) var(--space-2);
+      cursor: pointer;
+      transition: background var(--motion-state);
+    }
+    /* Hover draws a border, as on the options; only the selected row takes the fill. */
+    .issue-tab:hover {
+      box-shadow: inset 0 0 0 1px var(--border);
+    }
+    .issue-tab:focus-visible {
+      outline-offset: -2px;
+    }
+    .issue-tab[aria-pressed="true"] {
+      color: var(--foreground);
+      background: var(--overlay-hover);
+      font-weight: 600;
+    }
+    .issue-tab .n {
+      color: var(--muted-foreground);
+      font-variant-numeric: tabular-nums;
+      text-align: right;
+      font-weight: 400;
+    }
+    /* Each issue's subject and decision wrap onto further lines at every width, never cut off. */
+    .issue-tab .t, .issue-tab .a {
+      min-width: 0;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    .issue-tab .a {
+      color: var(--status-success);
+      font-weight: 600;
+    }
+    .issue-tab .a.open {
+      font-size: var(--text-sm);
+      font-weight: 300;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--accent);
     }
     .issue-head {
       display: flex;
       justify-content: space-between;
       align-items: baseline;
-      gap: var(--space-3);
-      margin-bottom: var(--space-2);
+      gap: var(--space-4);
+      margin-bottom: var(--space-3);
     }
     .issue-count {
-      font-size: var(--text-sm);
-      color: var(--muted-foreground);
       white-space: nowrap;
     }
     .question {
       color: var(--text-secondary);
-      margin-bottom: var(--space-4);
+      max-width: 68ch;
+      margin-bottom: var(--space-5);
     }
     .options {
       display: grid;
       grid-template-columns: minmax(0, 1fr);
-      gap: var(--space-2);
-      margin-bottom: var(--space-4);
+      gap: var(--space-1);
+      margin-bottom: var(--space-3);
     }
     .option {
       text-align: left;
       font: inherit;
       color: var(--foreground);
       background: var(--popover);
-      border: var(--surface-border-width) solid var(--border-subtle);
+      border: 1px solid var(--border-subtle);
       border-radius: var(--radius-md);
-      padding: var(--space-3) var(--space-4);
+      padding: var(--space-2) var(--space-3);
       cursor: pointer;
       transition: border-color var(--motion-state);
       display: flex;
       gap: var(--space-3);
       align-items: baseline;
-      min-width: 0;
     }
     .option:hover {
       border-color: var(--border);
     }
     .option[aria-pressed="true"] {
-      border-color: var(--foreground);
-    }
-    .option .letter {
-      font-family: var(--font-mono);
-      font-size: var(--text-sm);
-      color: var(--muted-foreground);
+      border-color: var(--border);
+      border-bottom-color: transparent;
+      border-radius: var(--radius-md) var(--radius-md) 0 0;
     }
     .option .label {
-      font-weight: var(--text-lg--font-weight);
+      font-weight: 500;
       flex: 1;
       min-width: 0;
       overflow-wrap: anywhere;
     }
+    .option[aria-pressed="true"] .label {
+      font-weight: 700;
+    }
+    .options .example {
+      margin-top: calc(-1 * var(--space-1));
+      border-color: var(--border);
+      border-top: 0;
+      border-radius: 0 0 var(--radius-md) var(--radius-md);
+    }
+    .option .letter {
+      font-weight: 600;
+      color: var(--muted-foreground);
+      font-variant-numeric: tabular-nums;
+      min-width: 1ch;
+    }
     .option .rec {
       margin-left: auto;
-      font-size: var(--text-sm);
-      font-weight: var(--text-sm--font-weight);
       color: var(--accent);
+      font-weight: 500;
       white-space: nowrap;
+    }
+    .option .rec.chosen {
+      color: var(--status-success);
     }
     .example {
       background: var(--popover);
-      border: var(--surface-border-width) solid var(--border-subtle);
+      border: 1px solid var(--border-subtle);
       border-radius: var(--radius-md);
-      padding: var(--space-4);
+      padding: var(--space-4) var(--space-5);
       color: var(--text-secondary);
       min-width: 0;
       overflow-wrap: anywhere;
     }
+    .example .row {
+      max-width: 68ch;
+    }
     .example .row + .row {
-      margin-top: var(--space-3);
+      margin-top: var(--space-4);
     }
     .example .k {
       display: block;
-      font-size: var(--text-sm);
-      font-weight: var(--text-sm--font-weight);
-      color: var(--muted-foreground);
       margin-bottom: var(--space-1);
     }
     .stepper {
@@ -241,37 +345,63 @@
       justify-content: space-between;
       align-items: center;
       gap: var(--space-3);
-      margin-top: var(--space-4);
+      margin-top: var(--space-3);
       font-size: var(--text-sm);
       color: var(--muted-foreground);
+      font-variant-numeric: tabular-nums;
     }
     .recommendation {
-      margin-top: var(--space-4);
-      padding-left: var(--space-4);
-      border-left: var(--space-1) solid var(--accent);
+      margin-top: var(--space-6);
       color: var(--text-secondary);
+      max-width: 68ch;
     }
     .recommendation strong {
       color: var(--foreground);
     }
-    .answer {
-      display: inline-block;
-      margin-top: var(--space-5);
-      background: var(--primary);
-      color: var(--primary-foreground);
-      border-radius: var(--radius-md);
-      padding: var(--space-2) var(--space-5);
-      font-weight: var(--text-lg--font-weight);
-      text-decoration: none;
+    .decide {
+      margin-top: var(--space-6);
+      padding-top: var(--space-5);
+      border-top: 1px solid var(--border-subtle);
     }
-    .answer:hover {
-      background: var(--primary-hover);
+    .decide h3 {
+      margin-bottom: var(--space-2);
+    }
+    .decide-hint {
+      font-size: var(--text-sm);
+      color: var(--text-secondary);
+      max-width: 68ch;
+      margin-bottom: var(--space-3);
+    }
+    .ask-link {
+      margin: 0;
+    }
+    .ask-fallback {
+      font-size: var(--text-sm);
+      color: var(--muted-foreground);
+      margin: 0;
+    }
+    .live-status {
+      font-size: var(--text-sm);
+      color: var(--status-warning);
+    }
+    .scheme {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: var(--space-2) var(--space-3);
+      margin: 0 0 var(--space-6);
+      font-size: var(--text-sm);
+      color: var(--text-secondary);
     }
 
-    .section {
-      border-top: var(--surface-border-width) solid var(--border-subtle);
+    #sections {
       margin-top: var(--space-10);
-      padding-top: var(--space-6);
+    }
+    #sections:not(:empty) {
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .section {
+      border-top: 1px solid var(--border-subtle);
     }
     details.section > summary {
       cursor: pointer;
@@ -279,6 +409,12 @@
       display: flex;
       justify-content: space-between;
       align-items: baseline;
+      gap: var(--space-4);
+      padding: var(--space-4) 0;
+    }
+    details.section > summary h2 {
+      font-size: var(--text-lg);
+      line-height: 1.3;
     }
     details.section > summary::-webkit-details-marker {
       display: none;
@@ -287,16 +423,20 @@
       content: "Show";
       font-size: var(--text-sm);
       color: var(--muted-foreground);
-      font-weight: var(--text-sm--font-weight);
+      font-weight: 400;
     }
     details.section[open] > summary::after {
       content: "Hide";
     }
+    details.section > summary:hover::after {
+      color: var(--foreground);
+    }
     .section-body {
-      margin-top: var(--space-4);
+      padding-bottom: var(--space-5);
       color: var(--text-secondary);
-      min-width: 0;
-      overflow-wrap: anywhere;
+    }
+    .section-body > p, .section-body > ul, .section-body > .note {
+      max-width: 68ch;
     }
     .section-body strong {
       color: var(--foreground);
@@ -307,6 +447,9 @@
     }
     li {
       margin-bottom: var(--space-2);
+    }
+    li::marker {
+      color: var(--muted-foreground);
     }
     .note {
       font-size: var(--text-sm);
@@ -321,11 +464,14 @@
     th, td {
       text-align: left;
       vertical-align: top;
-      padding: var(--space-3) var(--space-3) var(--space-3) 0;
-      border-top: var(--surface-border-width) solid var(--border-subtle);
+      padding: var(--space-2) var(--space-3) var(--space-2) 0;
+      border-top: 1px solid var(--border-subtle);
     }
     th {
-      font-weight: var(--text-lg--font-weight);
+      font-weight: 300;
+      font-size: var(--text-sm);
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
       color: var(--muted-foreground);
     }
     td:first-child {
@@ -339,49 +485,76 @@
       padding: var(--space-10) 0;
       color: var(--muted-foreground);
     }
-    @media (orientation: portrait) {
-      .page {
-        max-width: none;
-      }
+    #foot {
+      margin-top: var(--space-8);
+    }
+    @media (max-width: 600px) {
       h1 {
         font-size: var(--text-2xl);
       }
       .issue {
         padding: var(--space-4);
       }
+      td:first-child {
+        width: auto;
+      }
       .issue-head {
-        flex-wrap: wrap;
+        flex-direction: column;
+        gap: var(--space-1);
+      }
+      /* On a phone each issue's answer stands on its own line under its title. */
+      .issue-tab {
+        grid-template-columns: 2ch minmax(0, 1fr);
+        row-gap: var(--space-1);
+      }
+      .issue-tab .a {
+        grid-column: 2;
       }
       .option {
         flex-wrap: wrap;
+        row-gap: var(--space-1);
       }
       .option .rec {
         flex-basis: 100%;
         margin-left: 0;
+        padding-left: calc(1ch + var(--space-3));
       }
-      .stepper {
-        flex-wrap: wrap;
-      }
-      td:first-child {
-        width: auto;
-      }
+    }
+    .meta dd.wide {
+      grid-column: 2 / -1;
     }
     </style>
   </head>
   <body>
     <div class="page">
-      <div class="topbar"><span id="kicker">Design Document</span><button type="button" class="btn-ghost" id="themeBtn">Light</button></div>
+      <div class="topbar"><span class="live-status" id="liveStatus" role="status" hidden>Live updates paused. Reload to retry.</span><button type="button" class="btn-ghost" id="themeBtn">Light</button></div>
+      <p class="scheme" id="scheme" hidden><span id="schemeText"></span><button type="button" class="btn-ghost" id="schemeUse">Use them for every reader</button></p>
       <p class="empty" id="loading">Loading…</p>
       <main id="doc" hidden>
         <h1 id="title"></h1>
         <div class="meta" id="meta"></div>
         <p class="objective" id="objective"></p>
 
-        <div class="issues" id="issueCards" aria-label="Open issues"></div>
-        <p class="note" id="noIssues" hidden>No issue is open. Every decision stands under Resolved issues.</p>
+        <section class="issue" id="issueCard" hidden aria-label="Issues">
+          <div class="issue-tabs" id="issueTabs" role="group" aria-label="Issues"></div>
+          <div class="issue-head"><h2 id="issueTitle"></h2><span class="issue-count" id="issueCount"></span></div>
+          <p class="question" id="question"></p>
+          <div class="options" id="options"></div>
+          <div class="example" id="example" aria-live="polite"></div>
+          <div class="stepper" hidden>
+            <button type="button" class="btn-ghost" id="prev">Previous</button><span id="optCount"></span><button type="button" class="btn-ghost" id="next">Next</button>
+          </div>
+          <div class="recommendation" id="recommendation"></div>
+          <div class="decide" id="decide">
+            <h3>Your decision</h3>
+            <p class="decide-hint">Each option above opens its worked example; it records nothing. To decide, open the question below: its thread opens beside the page, and the option you pick there is your decision.</p>
+            <div id="askLink"></div>
+          </div>
+        </section>
+        <p class="note" id="noIssues" hidden>This document holds no issue.</p>
 
         <div id="sections"></div>
-        <p class="note" id="foot" style="margin-top: var(--space-10)"></p>
+        <p class="note" id="foot"></p>
       </main>
     </div>
     <script>
@@ -394,9 +567,20 @@
           .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
           .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, "<a href=\"$2\" target=\"_blank\" rel=\"noopener\">$1</a>");
       const letter = (i) => String.fromCharCode(65 + i);
-      let meta = {}, sections = [], issues = [];
-      const curs = {};
+      let meta = {}, sections = [], issues = [], iss = 0, cur = -1;
       const openIssues = () => issues.filter((i) => i.status !== "resolved").sort((a, b) => (a.n || 0) - (b.n || 0));
+      const allIssues = () => issues.slice().sort((a, b) => (a.n || 0) - (b.n || 0));
+      const decided = (it) => it.status === "resolved";
+      // The option a resolved issue settled on: its `chosen` id, else the option id its decision opens with.
+      const chosenIdx = (it) => {
+        if (!decided(it)) return -1;
+        const o = it.options || [], d = String(it.decision || "");
+        const i = o.findIndex((x) => x.id === it.chosen);
+        return i >= 0 ? i : o.findIndex((x) => d.startsWith(x.id + ":") || d.startsWith(x.id + " ") || (x.label && d.startsWith(x.label)));
+      };
+      const ICON_OPEN = "<svg class=\"ic open\" viewBox=\"0 0 24 24\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .8-1 1.5v.7\"/><path d=\"M12 17h.01\"/></svg>";
+      const ICON_DONE = "<svg class=\"ic done\" viewBox=\"0 0 24 24\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"m8 12 3 3 5-6\"/></svg>";
+      let picked = false;
 
       function sectionBody(s) {
         let h = "";
@@ -420,22 +604,61 @@
         $("loading").hidden = true;
         $("doc").hidden = false;
         document.title = meta.title || "Design Document";
-        $("kicker").textContent = "Design Document" + (meta.author ? " · " + meta.author : "");
         $("title").textContent = meta.title || "";
         const ch = meta.change || {};
-        const chips = [];
-        if (meta.state) chips.push("<span class=\"chip state\">" + esc(meta.state) + "</span>");
-        if (ch.label) chips.push("<a class=\"chip\" href=\"" + esc(ch.url || "#") + "\" target=\"_blank\" rel=\"noopener\">" + esc(ch.label) + "</a>");
-        [ch.product, ch.maturity, ch.priority, ch.value, ch.investment].filter(Boolean).forEach((x) => chips.push("<span class=\"chip\">" + esc(x) + "</span>"));
-        if (meta.decider) chips.push("<span>decider: " + esc(meta.decider) + "</span>");
-        $("meta").innerHTML = chips.join("");
+        // Metadata as label: value pairs, two pairs per row; empty and none values are left out.
+        const shown = (x) => x && !/^(none|null|n\/a|-)$/i.test(String(x).trim());
+        const pairs = [];
+        if (shown(meta.state)) pairs.push(["State", esc(meta.state), "state"]);
+        if (shown(meta.decider)) pairs.push(["Decider", esc(meta.decider)]);
+        if (shown(meta.author)) pairs.push(["Author", esc(meta.author)]);
+        if (shown(ch.label)) {
+          pairs.push([
+            "Change",
+            /\/issues\/\d+/.test(ch.url || "")
+              ? "<a href=\"" + esc(ch.url) + "\" target=\"_blank\" rel=\"noopener\" title=\"Opens the Change on GitHub\">" + esc(ch.label) + " ↗</a>"
+              : esc(ch.label),
+          ]);
+        }
+        [["Product", ch.product], ["Maturity", ch.maturity], ["Priority", ch.priority], ["Value", ch.value], ["Investment", ch.investment]]
+          .filter(([, x]) => shown(x))
+          .forEach(([k, x]) => pairs.push([k, esc(x)]));
+        // An odd last pair takes the rest of its row, so every row's rule runs the full width.
+        if (pairs.length % 2) {
+          const l = pairs[pairs.length - 1];
+          l[2] = ((l[2] || "") + " wide").trim();
+        }
+        $("meta").innerHTML = pairs.length ? "<dl>" + pairs.map(([k, v, c]) => "<dt>" + k + "</dt><dd" + (c ? " class=\"" + c + "\"" : "") + ">" + v + "</dd>").join("") + "</dl>" : "";
         $("objective").innerHTML = inl(meta.objective || "");
 
-        const open = openIssues();
-        $("issueCards").hidden = !open.length;
-        $("noIssues").hidden = !!open.length;
-        $("issueCards").innerHTML = open.map((it) => issueCard(it, open.length)).join("");
-        $("issueCards").querySelectorAll(".issue").forEach((card) => wireCard(card, open.filter((it) => String(it.n) === card.dataset.n)[0]));
+        const all = allIssues(), open = openIssues();
+        $("issueCard").hidden = !all.length;
+        $("noIssues").hidden = !!all.length;
+        if (all.length) {
+          // First view: the first open issue; after that the reader's own pick stays.
+          if (!picked) {
+            const f = all.findIndex((x) => !decided(x));
+            iss = f >= 0 ? f : 0;
+          }
+          if (iss >= all.length) iss = 0;
+          $("issueTabs").hidden = all.length < 2;
+          $("issueTabs").innerHTML = all.map((it, i) => {
+            const c = chosenIdx(it), o = (it.options || [])[c];
+            const answer = decided(it) ? (o ? (o.pill || o.label) : String(it.decision || "")) : "";
+            return "<button type=\"button\" class=\"issue-tab\" data-i=\"" + i + "\" aria-pressed=\"" + (i === iss) + "\" title=\"" + esc(it.title) + "\""
+              + " aria-label=\"Issue " + esc(it.n) + ", " + (decided(it) ? "decided: " + esc(answer) : "open") + ": " + esc(it.title) + "\">"
+              + "<span class=\"n\">" + esc(it.n) + "</span><span class=\"t\">" + esc(it.title) + "</span>"
+              + (decided(it) ? "<span class=\"a\">" + esc(answer) + "</span>" : "<span class=\"a open\">Open</span>") + "</button>";
+          }).join("");
+          $("issueTabs").querySelectorAll(".issue-tab").forEach((b) =>
+            b.addEventListener("click", () => {
+              picked = true;
+              iss = Number(b.dataset.i);
+              showIssue(true);
+            })
+          );
+          showIssue(false);
+        }
 
         const done = issues.filter((i) => i.status === "resolved").sort((a, b) => (a.n || 0) - (b.n || 0));
         let html = sections.slice().sort((a, b) => (a.order || 0) - (b.order || 0)).map((s) => fold(s.title, sectionBody(s), false)).join("");
@@ -443,63 +666,125 @@
           html += fold(
             "Resolved issues",
             "<div class=\"table-wrap\"><table><thead><tr><th>Question</th><th>Decision</th></tr></thead><tbody>"
-              + done.map((it) => "<tr><td>" + esc(it.n) + ". " + esc(it.title) + "</td><td>" + inl(it.decision || "") + (it.decidedBy ? " <span class=\"note\">" + esc(it.decidedBy) + (it.decidedAt ? ", " + esc(it.decidedAt) : "") + ".</span>" : "") + "</td></tr>").join("")
+              + done.map((it) => "<tr><td>" + esc(it.n) + ". " + esc(it.title) + "</td><td>" + inl(it.decision || "") + (it.decidedBy ? (/[.!?]$/.test(String(it.decision || "").trim()) ? "" : ".") + " <span class=\"note\">Decided by " + esc(it.decidedBy) + (it.decidedAt ? ", " + esc(it.decidedAt) : "") + ".</span>" : "") + "</td></tr>").join("")
               + "</tbody></table></div>",
             !open.length,
           );
         }
-        if ((meta.log || []).length) html += fold("Log", "<ul>" + meta.log.map((l) => "<li>" + inl(l) + "</li>").join("") + "</ul>", false);
+        if ((meta.log || []).length) html += fold("Log", "<ul>" + meta.log.map((l) => "<li>" + inl(l && typeof l === "object" ? [l.date, l.text].filter(Boolean).join(": ") : l) + "</li>").join("") + "</ul>", false);
         $("sections").innerHTML = html;
         $("foot").innerHTML = meta.base ? "Base: " + inl(meta.base) : "";
       }
 
-      // Each open issue has its own card: its question, its options with the recommended one tagged, its stepper
-      // through the worked example of each option, its recommendation and its ask. A card keeps its option across a re-render.
-      function issueCard(it, count) {
+      function showIssue(reset) {
+        const all = allIssues();
+        const it = all[iss];
+        const done = decided(it);
+        $("issueTabs").querySelectorAll(".issue-tab").forEach((b) => b.setAttribute("aria-pressed", String(Number(b.dataset.i) === iss)));
+        $("issueTitle").textContent = it.title;
+        $("issueCount").textContent = "Issue " + it.n + " · " + (done ? "decided" : "open");
+        $("question").innerHTML = inl(it.question || "");
         const opts = it.options || [];
         const recIdx = opts.findIndex((o) => o.id === it.recommended);
-        return "<section class=\"issue\" data-n=\"" + esc(it.n) + "\" aria-label=\"Issue " + esc(it.n) + "\">"
-          + "<div class=\"issue-head\"><h2>" + esc(it.title) + "</h2><span class=\"issue-count\">Issue " + esc(it.n) + (count > 1 ? " of " + count + " open" : "") + "</span></div>"
-          + "<p class=\"question\">" + inl(it.question || "") + "</p>"
-          + "<div class=\"options\">" + opts.map((o, i) => "<button type=\"button\" class=\"option\" data-o=\"" + i + "\"><span class=\"letter\">" + letter(i) + "</span><span class=\"label\">" + esc(o.label) + "</span>" + (i === recIdx ? "<span class=\"rec\">recommended</span>" : "") + "</button>").join("") + "</div>"
-          + "<div class=\"example\" aria-live=\"polite\"></div>"
-          + "<div class=\"stepper\"><button type=\"button\" class=\"btn-ghost prev\">Previous option</button><span class=\"opt-count\"></span><button type=\"button\" class=\"btn-ghost next\">Next option</button></div>"
-          + "<div class=\"recommendation\">" + (recIdx >= 0 ? "<strong>Recommended: " + letter(recIdx) + ", " + esc(opts[recIdx].pill || opts[recIdx].label) + ".</strong> " + inl(it.why || "") : "") + "</div>"
-          + (it.askUrl ? "<a class=\"answer\" href=\"" + esc(it.askUrl) + "\" target=\"_blank\" rel=\"noopener\">Answer on the page</a>" : "")
-          + "</section>";
-      }
-
-      function wireCard(card, it) {
-        const opts = it.options || [];
-        if (!(it.n in curs) || curs[it.n] >= opts.length) curs[it.n] = 0;
-        const show = () => {
-          const cur = curs[it.n];
-          card.querySelectorAll(".option").forEach((b) => b.setAttribute("aria-pressed", String(Number(b.dataset.o) === cur)));
-          const o = opts[cur] || { rows: [] };
-          card.querySelector(".example").innerHTML = (o.rows || []).map((r) => "<div class=\"row\"><span class=\"k\">" + esc(r[0]) + "</span>" + inl(r[1]) + "</div>").join("");
-          card.querySelector(".opt-count").textContent = "Option " + letter(cur) + " of " + opts.length;
-          card.querySelector(".prev").disabled = cur === 0;
-          card.querySelector(".next").disabled = cur >= opts.length - 1;
-        };
-        card.querySelectorAll(".option").forEach((b) =>
+        const chIdx = chosenIdx(it);
+        const markIdx = done ? chIdx : recIdx;
+        if (reset || cur < 0 || cur >= opts.length) cur = markIdx >= 0 ? markIdx : 0;
+        $("options").after($("example"));
+        $("options").innerHTML = opts.map((o, i) =>
+          "<button type=\"button\" class=\"option\" data-o=\"" + i + "\" aria-controls=\"example\"><span class=\"letter\">" + letter(i) + "</span><span class=\"label\">" + esc(o.label) + "</span>"
+          + (i === markIdx ? (done ? "<span class=\"rec chosen\">chosen</span>" : "<span class=\"rec\">recommended</span>") : "") + "</button>"
+        ).join("");
+        $("options").querySelectorAll(".option").forEach((b) =>
           b.addEventListener("click", () => {
-            curs[it.n] = Number(b.dataset.o);
-            show();
+            cur = Number(b.dataset.o);
+            showOption();
           })
         );
-        card.querySelector(".prev").addEventListener("click", () => {
-          if (curs[it.n] > 0) {
-            curs[it.n]--;
-            show();
+        $("recommendation").innerHTML = done
+          ? "<strong>Decided" + (chIdx >= 0 ? ": " + letter(chIdx) + ", " + esc(opts[chIdx].pill || opts[chIdx].label) : "") + ".</strong> " + inl(it.decision || "")
+            + (it.decidedBy ? (/[.!?]$/.test(String(it.decision || "").trim()) ? "" : ".") + " <span class=\"note\">Decided by " + esc(it.decidedBy) + (it.decidedAt ? ", " + esc(it.decidedAt) : "") + ".</span>" : "")
+          : (recIdx >= 0 ? "<strong>Recommended: " + letter(recIdx) + ", " + esc(opts[recIdx].pill || opts[recIdx].label) + ".</strong> " + inl(it.why || "") : "");
+        $("decide").hidden = done;
+        // An open issue links to its ask's thread, where the pick is recorded. No card stands on the page: the viewer draws one over its open comments panel.
+        const VIEWER_THREAD = /^https:\/\/artifacts\.outcome\.engineering\/a\/([\w-]+)\?thread=([\w-]+)$/;
+        const rawThread = /^https:\/\//.test(String(it.askThread || "")) ? String(it.askThread) : "";
+        const thread = rawThread.replace(VIEWER_THREAD, "https://artifact-assets.outcome.engineering/thread/$1/$2");
+        $("askLink").innerHTML = done ? "" : thread
+          ? "<p class=\"ask-link\"><a href=\"" + esc(thread) + "\">Open the question of issue " + esc(it.n) + "</a></p>"
+          : "<p class=\"ask-fallback\">The question of this issue is in the comments on this page.</p>";
+        showOption();
+      }
+
+      function showOption() {
+        const it = allIssues()[iss];
+        const opts = it.options || [];
+        $("options").querySelectorAll(".option").forEach((b) => b.setAttribute("aria-pressed", String(Number(b.dataset.o) === cur)));
+        const none = !opts.length;
+        $("options").hidden = none;
+        $("example").hidden = none;
+        // The worked example opens right below the option it belongs to.
+        const sel = $("options").querySelector("[data-o=\"" + cur + "\"]");
+        if (sel) sel.after($("example"));
+        const o = opts[cur] || { rows: [] };
+        $("example").innerHTML = (o.rows || []).map((r) => "<div class=\"row\"><span class=\"k\">" + esc(r[0]) + "</span>" + inl(r[1]) + "</div>").join("");
+        $("optCount").textContent = "Option " + letter(cur) + " of " + opts.length;
+        $("prev").disabled = cur === 0;
+        $("next").disabled = cur >= opts.length - 1;
+      }
+      $("prev").addEventListener("click", () => {
+        if (cur > 0) {
+          cur--;
+          showOption();
+        }
+      });
+      $("next").addEventListener("click", () => {
+        const n = (allIssues()[iss].options || []).length;
+        if (cur < n - 1) {
+          cur++;
+          showOption();
+        }
+      });
+
+      // Colours a reader tuned in the picker of versions 11 to 15: shown again in this browser, and sent on a click
+      // so the next form version can make them every reader's colours.
+      const GRAYS = { 10: .995, 25: .99, 50: .98, 75: .96, 100: .95, 200: .9, 300: .8, 400: .65, 500: .45, 600: .33, 700: .27, 750: .225, 800: .18, 850: .135, 900: .09, 950: .03, 975: .02 };
+      const BRANDS = { "brand-dark": [.72, 1], "brand-light": [.5, 1], "brand-dark-hover": [.78, 1], "brand-dark-pressed": [.84, 1], "brand-light-hover": [.45, 1], "brand-light-pressed": [.4, 1], "brand-muted": [.72, .5], "brand-muted-light": [.92, .29], "brand-deep": [.3, .71] };
+      function applyScheme(h, c, n) {
+        const st = document.documentElement.style;
+        Object.entries(GRAYS).forEach(([k, l]) => st.setProperty("--gray-" + k, "oklch(" + l + " " + n + " " + h + ")"));
+        Object.entries(BRANDS).forEach(([k, [l, f]]) => st.setProperty("--" + k, "oklch(" + l + " " + (c * f).toFixed(3) + " " + h + ")"));
+        st.setProperty("--glow-dark", "oklch(0.72 " + c + " " + h + " / 0.2)");
+        st.setProperty("--selection-dark", "oklch(0.72 " + c + " " + h + " / 0.4)");
+        st.setProperty("--selection-light", "oklch(0.5 " + c + " " + h + " / 0.25)");
+      }
+      let tuned = null;
+      try {
+        tuned = JSON.parse(localStorage.getItem("dd-palette") || "null");
+      } catch (e) {}
+      if (Array.isArray(tuned) && tuned.length === 3 && tuned.every((x) => Number.isFinite(Number(x)))) {
+        const [h, c, n] = tuned.map(Number);
+        const desc = "hue " + h + " \u00b7 accent " + c.toFixed(3) + " \u00b7 neutral " + n.toFixed(3);
+        applyScheme(h, c, n);
+        $("schemeText").textContent = "These are the colours you tuned (" + desc + "), shown only in this browser.";
+        $("scheme").hidden = false;
+        $("schemeUse").addEventListener("click", async () => {
+          $("schemeUse").disabled = true;
+          try {
+            if (!window.openArtifacts || !openArtifacts.db) throw { code: "no_shell" };
+            await openArtifacts.ready;
+            await openArtifacts.db.collection("palette").set("chosen", { hue: h, accent: c, neutral: n, at: new Date().toISOString() });
+            $("schemeText").textContent = "Sent (" + desc + "). The next form version makes them every reader's colours.";
+            $("schemeUse").hidden = true;
+          } catch (e) {
+            const code = e && (e.code || e.message);
+            $("schemeUse").disabled = false;
+            $("schemeText").textContent = code === "data_editors_only"
+              ? "Not sent: only an editor of this page can send them."
+              : code === "no_shell"
+              ? "Not sent: open this page in Open Artifacts to send them."
+              : "Not sent. Try again.";
           }
         });
-        card.querySelector(".next").addEventListener("click", () => {
-          if (curs[it.n] < opts.length - 1) {
-            curs[it.n]++;
-            show();
-          }
-        });
-        show();
       }
 
       // Theme: dark by default, light by preference, the page's own switch, and the viewer's theme.
@@ -536,7 +821,6 @@
       }
       const staticData = document.getElementById("design-data");
       if (staticData) {
-        // A rendered design.html carries its pinned data.json and reads nothing over the network.
         const pinned = JSON.parse(staticData.textContent);
         const items = (name) => ((pinned[name] || {}).items || []);
         meta = (items("meta").filter((d) => d.id === "doc")[0] || { data: {} }).data;
@@ -555,7 +839,15 @@
             $("loading").hidden = false;
             $("loading").textContent = "Could not load: " + (err && err.message || err);
           }
-          ["meta", "sections", "issues"].forEach((c) => openArtifacts.db.collection(c).subscribe(() => load().catch(() => {})));
+          const onLive = (ev) => {
+            if (ev && ev.offline) {
+              $("liveStatus").hidden = false;
+              return;
+            }
+            $("liveStatus").hidden = true;
+            load().catch(() => {});
+          };
+          ["meta", "sections", "issues"].forEach((c) => openArtifacts.db.collection(c).subscribe(onLive));
         });
       }
     })();
