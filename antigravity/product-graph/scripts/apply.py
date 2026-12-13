@@ -65,7 +65,120 @@ _AGENT_PROSE_RE = re.compile(
 )
 
 _FILENAME_WITH_EXT_RE = re.compile(
-    r"^[A-Za-z0-9._-]*[A-Za-z0-9_-]\.[A-Za-z][A-Za-z0-9]{0,9}$"
+    r"^[A-Za-z0-9._-]*[A-Za-z0-9_-]\.([A-Za-z][A-Za-z0-9]{0,9})$"
+)
+_RECOGNIZED_FILE_EXTS: frozenset[str] = frozenset(
+    {
+        "bash",
+        "bat",
+        "c",
+        "cc",
+        "cfg",
+        "cjs",
+        "cmake",
+        "cmd",
+        "conf",
+        "cpp",
+        "cs",
+        "css",
+        "csv",
+        "diff",
+        "dockerfile",
+        "env",
+        "erl",
+        "ex",
+        "exs",
+        "fish",
+        "go",
+        "gql",
+        "gradle",
+        "graphql",
+        "gz",
+        "h",
+        "hcl",
+        "hpp",
+        "hs",
+        "htm",
+        "html",
+        "ico",
+        "ini",
+        "java",
+        "jpeg",
+        "jpg",
+        "js",
+        "json",
+        "jsonc",
+        "jsonl",
+        "jsx",
+        "kt",
+        "less",
+        "lock",
+        "log",
+        "lua",
+        "md",
+        "mdx",
+        "mjs",
+        "mk",
+        "ml",
+        "nim",
+        "nix",
+        "patch",
+        "pdf",
+        "php",
+        "pl",
+        "png",
+        "proto",
+        "ps1",
+        "py",
+        "pyi",
+        "r",
+        "rb",
+        "rs",
+        "rst",
+        "scala",
+        "scss",
+        "sh",
+        "sql",
+        "svg",
+        "swift",
+        "tar",
+        "tf",
+        "tfvars",
+        "toml",
+        "ts",
+        "tsv",
+        "tsx",
+        "txt",
+        "webp",
+        "whl",
+        "xml",
+        "yaml",
+        "yml",
+        "zig",
+        "zip",
+        "zsh",
+    }
+)
+_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_KNOWN_REPO_ROOT_PREFIXES: frozenset[str] = frozenset(
+    {
+        "agents",
+        "assets",
+        "config",
+        "docs",
+        "evals",
+        "fixtures",
+        "plugins",
+        "probes",
+        "references",
+        "scripts",
+        "skills",
+        "spx",
+        "src",
+        "tests",
+        "tools",
+        "workflows",
+    }
 )
 _LEADING_TOKEN_PUNCT = "()[]{}<>,;:'\"!?"
 _TRAILING_TOKEN_PUNCT = "()[]{}<>,;:'\"!?."
@@ -131,7 +244,9 @@ class ApplyError(RuntimeError):
 
 
 def _current_branch(repo: Path, *, runner: CommandRunner) -> str | None:
-    proc = _git(["symbolic-ref", "--quiet", "--short", "HEAD"], repo=repo, runner=runner)
+    proc = _git(
+        ["symbolic-ref", "--quiet", "--short", "HEAD"], repo=repo, runner=runner
+    )
     if proc.returncode != 0:
         return None
     name = proc.stdout.strip()
@@ -272,6 +387,59 @@ def _strip_inline_code_spans(text: str) -> str:
     return "".join(out)
 
 
+def _is_recognized_filename(token: str) -> bool:
+    if "/" in token:
+        return False
+    match = _FILENAME_WITH_EXT_RE.match(token)
+    if match is None:
+        return False
+    return match.group(1).lower() in _RECOGNIZED_FILE_EXTS
+
+
+def _is_filesystem_path(token: str) -> bool:
+    if "/" not in token or "://" in token or ":" in token:
+        return False
+    trimmed = token.rstrip("/")
+    if not trimmed:
+        return False
+    has_leading_root = trimmed.startswith(("/", "./", "../", "~/"))
+    body = trimmed
+    if body.startswith("~/"):
+        body = body[2:]
+    elif body.startswith("/"):
+        body = body[1:]
+    segments = body.split("/")
+    if len(segments) < 2 or any(
+        not seg or _PATH_SEGMENT_RE.match(seg) is None for seg in segments
+    ):
+        return False
+
+    first = segments[0]
+    last = segments[-1]
+    is_dot_config = first.startswith(".") and first not in {".", ".."}
+    is_known_root = has_leading_root or first in _KNOWN_REPO_ROOT_PREFIXES
+    last_is_filename = _is_recognized_filename(last)
+
+    if is_dot_config:
+        for seg in segments[1:]:
+            if not _is_recognized_filename(seg) and _AGENT_PROSE_RE.search(seg):
+                return False
+        return True
+
+    if last_is_filename:
+        if is_known_root:
+            return True
+        return not any(_AGENT_PROSE_RE.search(seg) for seg in segments[:-1])
+
+    if is_known_root:
+        for seg in segments[1:]:
+            if _AGENT_PROSE_RE.search(seg):
+                return False
+        return True
+
+    return False
+
+
 def _strip_path_and_filename_tokens(text: str) -> str:
     kept_lines: list[str] = []
     for line in text.splitlines():
@@ -280,7 +448,7 @@ def _strip_path_and_filename_tokens(text: str) -> str:
             core = token.lstrip(_LEADING_TOKEN_PUNCT).rstrip(_TRAILING_TOKEN_PUNCT)
             if not core:
                 continue
-            if "/" in core or _FILENAME_WITH_EXT_RE.match(core) is not None:
+            if _is_filesystem_path(core) or _is_recognized_filename(core):
                 continue
             kept_tokens.append(token)
         kept_lines.append(" ".join(kept_tokens))
@@ -1950,7 +2118,9 @@ def _resolve_commit_optional(
     *,
     runner: CommandRunner,
 ) -> str | None:
-    proc = _git(["rev-parse", "--verify", f"{ref}^{{commit}}"], repo=repo, runner=runner)
+    proc = _git(
+        ["rev-parse", "--verify", f"{ref}^{{commit}}"], repo=repo, runner=runner
+    )
     if proc.returncode != 0:
         return None
     return proc.stdout.strip() or None
@@ -2056,19 +2226,17 @@ def _is_slug_link_only_text_diff(expected_text: str, actual_text: str) -> bool:
         old_plain = _PLAIN_SLUG_LINE_RE.match(old_line)
         new_linked = _LINKED_SLUG_LINE_RE.match(new_line)
         if old_plain is not None and new_linked is not None:
-            if (
-                old_plain.group(1) == new_linked.group(1)
-                and old_plain.group(2) == new_linked.group(3)
-            ):
+            if old_plain.group(1) == new_linked.group(1) and old_plain.group(
+                2
+            ) == new_linked.group(3):
                 continue
             return False
         old_sub = _PLAIN_SUBSECTION_RE.match(old_line)
         new_sub = _LINKED_SUBSECTION_RE.match(new_line)
         if old_sub is not None and new_sub is not None:
-            if (
-                old_sub.group(1) == new_sub.group(1)
-                and old_sub.group(2) == new_sub.group(2)
-            ):
+            if old_sub.group(1) == new_sub.group(1) and old_sub.group(
+                2
+            ) == new_sub.group(2):
                 continue
             return False
         return False
@@ -2178,7 +2346,10 @@ def check_declared_files_gate(
 
         repaired_text = audited_text
         for repair in repairs_by_path.get(rel_path, ()):
-            if repair.kind in MECHANICAL_REPAIR_KINDS and repair.old_text in repaired_text:
+            if (
+                repair.kind in MECHANICAL_REPAIR_KINDS
+                and repair.old_text in repaired_text
+            ):
                 repaired_text = repaired_text.replace(
                     repair.old_text, repair.new_text, 1
                 )
@@ -2225,7 +2396,9 @@ def _spec_file_in_tree(
     *,
     runner: CommandRunner,
 ) -> str | None:
-    proc = _git(["ls-tree", "--name-only", ref, f"{node_dir}/"], repo=repo, runner=runner)
+    proc = _git(
+        ["ls-tree", "--name-only", ref, f"{node_dir}/"], repo=repo, runner=runner
+    )
     if proc.returncode != 0:
         return None
     for line in proc.stdout.splitlines():
@@ -2267,7 +2440,9 @@ def _path_existed_in_tree(
     *,
     runner: CommandRunner,
 ) -> bool:
-    proc = _git(["ls-tree", "-r", "--name-only", ref, "--", rel_path], repo=repo, runner=runner)
+    proc = _git(
+        ["ls-tree", "-r", "--name-only", ref, "--", rel_path], repo=repo, runner=runner
+    )
     return proc.returncode == 0 and bool(proc.stdout.strip())
 
 

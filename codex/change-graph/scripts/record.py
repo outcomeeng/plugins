@@ -1543,14 +1543,27 @@ def check_draft(
     emergency_hotfix: bool = False,
     runner: CommandRunner = default_runner,
 ) -> FormCheckResult:
-    """Run standard form check plus creation-only guards on new Proposed Drafts."""
-    del repo_root, dated_history_globs, runner
+    """Run standard form check plus creation-only guards on unpublished Drafts."""
+    del dated_history_globs, runner
+    if repo_root is not None and not Path(repo_root).is_dir():
+        return FormCheckResult(
+            passed=False,
+            findings=[
+                FormFinding(
+                    rule="invalid-repo-root",
+                    location="repo_root",
+                    detail=f"repo_root must be an existing directory, got {repo_root!s}",
+                )
+            ],
+            frame_nodes=(),
+        )
+
     maturity = draft.metadata.get("maturity")
-    is_new_proposed = published_draft is None and maturity in (None, "Proposed")
+    is_unpublished = published_draft is None
     parent = draft.metadata.get("parent")
     effective_draft = draft
     if (
-        is_new_proposed
+        is_unpublished
         and emergency_hotfix
         and parent is None
         and isinstance(operator_instruction, str)
@@ -1568,10 +1581,19 @@ def check_draft(
     )
     if any(item.rule == "old-form" for item in result.findings):
         return result
-    if not is_new_proposed:
+    if not is_unpublished:
         return result
 
-    findings = list(result.findings)
+    findings: list[FormFinding] = []
+    if maturity is not None and maturity != "Proposed":
+        findings.append(
+            FormFinding(
+                rule="proposed-only",
+                location="front-matter.maturity",
+                detail=f"unpublished Draft admits only Maturity 'Proposed', got {maturity!r}",
+            )
+        )
+    findings.extend(result.findings)
     matched_parent: dict[str, str] | None = None
     duplicate_check_partial = False
 

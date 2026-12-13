@@ -705,11 +705,180 @@ def _audit_finding_payload(finding: AuditFindingInput) -> dict[str, Any]:
 AssertionJudge = Callable[[AuditAssertionRow, str], list[AuditFindingInput]]
 
 
+def _validate_audit_judgment(
+    judgment: Mapping[str, Any] | None,
+    *,
+    coverage_field: str,
+    required_items: Sequence[str],
+    unread_code: str,
+    context_label: str,
+) -> tuple[list[str], list[AuditFindingInput], str]:
+    """Validate an audit Verifier judgment payload before sealing any run."""
+    if judgment is None:
+        raise VerificationError(
+            "missing_judgment",
+            f"{context_label} requires --judgment-file holding the auditing Verifier's "
+            f"{coverage_field}, findings, and verdict",
+        )
+    if not isinstance(judgment, Mapping):
+        raise VerificationError(
+            "invalid_judgment",
+            f"{context_label} judgment payload must be a JSON object",
+        )
+
+    raw_covered = judgment.get(coverage_field)
+    if not isinstance(raw_covered, list):
+        raise VerificationError(
+            "invalid_judgment",
+            f"judgment payload field {coverage_field!r} must be a list of strings",
+        )
+    covered: list[str] = []
+    for item in raw_covered:
+        if not isinstance(item, str) or not item.strip():
+            raise VerificationError(
+                "invalid_judgment",
+                f"each entry in {coverage_field!r} must be a non-empty string",
+            )
+        normalized = (
+            Path(item.strip()).as_posix()
+            if coverage_field == "judgedPaths"
+            else item.strip()
+        )
+        covered.append(normalized)
+
+    raw_findings = judgment.get("findings")
+    if not isinstance(raw_findings, list):
+        raise VerificationError(
+            "invalid_judgment",
+            "judgment payload field 'findings' must be a list",
+        )
+    parsed_findings: list[AuditFindingInput] = []
+    for idx, raw_item in enumerate(raw_findings):
+        if not isinstance(raw_item, Mapping):
+            raise VerificationError(
+                "invalid_judgment",
+                f"finding at index {idx} must be a JSON object",
+            )
+        vals: dict[str, str] = {}
+        for field_name in ("rule", "location", "message", "observed", "expected"):
+            raw_val = raw_item.get(field_name)
+            if not isinstance(raw_val, str) or not raw_val.strip():
+                raise VerificationError(
+                    "invalid_judgment",
+                    f"finding at index {idx} requires a non-empty string {field_name!r}",
+                )
+            vals[field_name] = raw_val.strip()
+        raw_sev = raw_item.get("severity", "blocking")
+        if not isinstance(raw_sev, str) or not raw_sev.strip():
+            raise VerificationError(
+                "invalid_judgment",
+                f"finding at index {idx} field 'severity' must be a non-empty string",
+            )
+        parsed_findings.append(
+            AuditFindingInput(
+                unit_id="",
+                rule=vals["rule"],
+                location=vals["location"],
+                message=vals["message"],
+                observed=vals["observed"],
+                expected=vals["expected"],
+                severity=raw_sev.strip(),
+            )
+        )
+
+    raw_verdict = judgment.get("verdict")
+    if not isinstance(raw_verdict, str) or raw_verdict not in VALID_REVIEW_VERDICTS:
+        raise VerificationError(
+            "invalid_judgment",
+            f"judgment payload field 'verdict' must be 'approved' or 'rejected', got {raw_verdict!r}",
+        )
+
+    covered_set = set(covered)
+    missing_items: list[str] = []
+    for req in required_items:
+        norm_req = Path(req).as_posix() if coverage_field == "judgedPaths" else req
+        if norm_req not in covered_set:
+            missing_items.append(norm_req)
+    if missing_items:
+        raise VerificationError(
+            unread_code,
+            f"cannot seal {context_label} while item(s) remain missing from {coverage_field}: "
+            f"{', '.join(missing_items)}",
+            detail={"unread": missing_items},
+        )
+
+    return covered, parsed_findings, raw_verdict
+
+
+def _combine_audit_findings(
+    deterministic: Sequence[AuditFindingInput],
+    verifier_findings: Sequence[AuditFindingInput],
+    *,
+    default_unit_id: str,
+) -> list[AuditFindingInput]:
+    """Merge deterministic and Verifier findings with 1-to-1 matching on (rule, location)."""
+    used = [False] * len(verifier_findings)
+    combined: list[AuditFindingInput] = []
+    for det in deterministic:
+        matched_idx: int | None = None
+        for idx, vf in enumerate(verifier_findings):
+            if not used[idx] and vf.rule == det.rule and vf.location == det.location:
+                matched_idx = idx
+                break
+        if matched_idx is not None:
+            used[matched_idx] = True
+            vf = verifier_findings[matched_idx]
+            combined.append(
+                AuditFindingInput(
+                    unit_id=det.unit_id,
+                    rule=vf.rule,
+                    location=vf.location,
+                    message=vf.message,
+                    observed=vf.observed,
+                    expected=vf.expected,
+                    severity=vf.severity,
+                )
+            )
+        else:
+            combined.append(det)
+    for idx, vf in enumerate(verifier_findings):
+        if not used[idx]:
+            combined.append(
+                AuditFindingInput(
+                    unit_id=vf.unit_id or default_unit_id,
+                    rule=vf.rule,
+                    location=vf.location,
+                    message=vf.message,
+                    observed=vf.observed,
+                    expected=vf.expected,
+                    severity=vf.severity,
+                )
+            )
+    return combined
+
+
+def _assert_audit_verdict_matches(verdict: str, findings_count: int) -> None:
+    expected_verdict = "rejected" if findings_count >= 1 else "approved"
+    if verdict != expected_verdict:
+        raise VerificationError(
+            "verdict_mismatch",
+            f"judgment verdict {verdict!r} mismatches finding count ({findings_count}); "
+            f"expected {expected_verdict!r}",
+            detail={
+                "verdict": verdict,
+                "findingsCount": findings_count,
+                "expectedVerdict": expected_verdict,
+            },
+        )
+
+
 def audit_assertions(
     repo: Path,
     node_or_spec: str,
     *,
     commit: str,
+    judgment: Mapping[str, Any] | None = None,
+    judgment_file: Path | None = None,
     scratch_dir: Path | None = None,
     judge: AssertionJudge | None = None,
     runner: CommandRunner = default_runner,
@@ -721,6 +890,99 @@ def audit_assertions(
     rows = parse_spec_assertions(spec_text)
     audit_rows = [row for row in rows if row.group_type == "Audit"]
     skipped_non_audit = [row.slug for row in rows if row.group_type != "Audit"]
+
+    if not audit_rows:
+        raise VerificationError(
+            "empty_audit_scope",
+            f"spec {spec_rel!r} at {commit} declares 0 Audit assertion rows; cannot seal an empty assertion audit",
+            detail={"path": spec_rel, "commit": commit},
+        )
+
+    resolved_judgment = (
+        judgment
+        if judgment is not None
+        else (
+            load_review_judgment(judgment_file) if judgment_file is not None else None
+        )
+    )
+    judged_assertions, verifier_findings, verdict = _validate_audit_judgment(
+        resolved_judgment,
+        coverage_field="judgedAssertions",
+        required_items=[row.slug for row in audit_rows],
+        unread_code="unread_assertion",
+        context_label="audit assertions",
+    )
+
+    root_unit = f"spec:{spec_rel}@{commit}"
+    vf_by_slug: dict[str, list[AuditFindingInput]] = {
+        row.slug: [] for row in audit_rows
+    }
+    unanchored_vf: list[AuditFindingInput] = []
+    for vf in verifier_findings:
+        matched_slug: str | None = None
+        for row in audit_rows:
+            if (
+                vf.location == f"{spec_rel}#{row.slug}"
+                or vf.location.endswith(f"#{row.slug}")
+                or vf.location == row.slug
+            ):
+                matched_slug = row.slug
+                break
+        if matched_slug is not None:
+            vf_by_slug[matched_slug].append(vf)
+        else:
+            unanchored_vf.append(vf)
+
+    combined_by_slug: dict[str, list[AuditFindingInput]] = {}
+    total_findings = 0
+    for row in audit_rows:
+        child_unit = f"assertion:{spec_rel}#{row.slug}@{commit}"
+        det_findings: list[AuditFindingInput] = []
+        if judge is not None:
+            det_findings = judge(row, spec_text)
+        else:
+            if row.link is not None:
+                det_findings.append(
+                    AuditFindingInput(
+                        unit_id=child_unit,
+                        rule="audit-unlinked",
+                        location=f"{spec_rel}#{row.slug}",
+                        message="Audit assertion row must not carry an artifact link",
+                        observed=f"linked to {row.link}",
+                        expected="plain unlinked Audit slug",
+                    )
+                )
+            if _INLINE_TAG_RE.search(row.text):
+                det_findings.append(
+                    AuditFindingInput(
+                        unit_id=child_unit,
+                        rule="no-inline-tag",
+                        location=f"{spec_rel}#{row.slug}",
+                        message="Audit assertion row carries an inline verification tag",
+                        observed=row.text,
+                        expected="untagged Audit assertion row",
+                    )
+                )
+        row_combined = _combine_audit_findings(
+            det_findings, vf_by_slug[row.slug], default_unit_id=child_unit
+        )
+        combined_by_slug[row.slug] = row_combined
+        total_findings += len(row_combined)
+
+    unanchored_combined = [
+        AuditFindingInput(
+            unit_id=root_unit,
+            rule=vf.rule,
+            location=vf.location,
+            message=vf.message,
+            observed=vf.observed,
+            expected=vf.expected,
+            severity=vf.severity,
+        )
+        for vf in unanchored_vf
+    ]
+    total_findings += len(unanchored_combined)
+    _assert_audit_verdict_matches(verdict, total_findings)
 
     def _run_in(work_dir: Path) -> dict[str, Any]:
         driver = VerificationRunDriver(
@@ -742,7 +1004,6 @@ def audit_assertions(
                 "sha256": hashlib.sha256(spec_text.encode("utf-8")).hexdigest(),
             }
         )
-        root_unit = f"spec:{spec_rel}@{commit}"
         driver.add_scope(
             _audit_scope_payload(
                 unit_id=root_unit,
@@ -771,43 +1032,22 @@ def audit_assertions(
                 unit_label=child_unit,
                 idempotency_key=f"scope-{row.slug}-{commit}",
             )
-            row_findings: list[AuditFindingInput] = []
-            if judge is not None:
-                row_findings = judge(row, spec_text)
-            else:
-                if row.link is not None:
-                    row_findings.append(
-                        AuditFindingInput(
-                            unit_id=child_unit,
-                            rule="audit-unlinked",
-                            location=f"{spec_rel}#{row.slug}",
-                            message="Audit assertion row must not carry an artifact link",
-                            observed=f"linked to {row.link}",
-                            expected="plain unlinked Audit slug",
-                        )
-                    )
-                if _INLINE_TAG_RE.search(row.text):
-                    row_findings.append(
-                        AuditFindingInput(
-                            unit_id=child_unit,
-                            rule="no-inline-tag",
-                            location=f"{spec_rel}#{row.slug}",
-                            message="Audit assertion row carries an inline verification tag",
-                            observed=row.text,
-                            expected="untagged Audit assertion row",
-                        )
-                    )
-            for idx, finding in enumerate(row_findings, start=1):
+            for idx, finding in enumerate(combined_by_slug[row.slug], start=1):
                 driver.add_finding(
                     _audit_finding_payload(finding),
                     idempotency_key=f"finding-{row.slug}-{idx}-{commit}",
                 )
+        for idx, finding in enumerate(unanchored_combined, start=1):
+            driver.add_finding(
+                _audit_finding_payload(finding),
+                idempotency_key=f"finding-root-{idx}-{commit}",
+            )
 
-        terminal = "approved" if driver.findings_count == 0 else "rejected"
-        sealed = driver.finish(terminal)
+        sealed = driver.finish(verdict)
         return {
             **sealed.to_dict(),
             "auditedAssertions": [row.slug for row in audit_rows],
+            "judgedAssertions": judged_assertions,
             "skippedNonAudit": skipped_non_audit,
         }
 
@@ -825,6 +1065,8 @@ def _audit_linked_evidence_kind(
     commit: str,
     audit_kind: str,
     linked_paths: Sequence[str],
+    findings_by_path: Mapping[str, Sequence[AuditFindingInput]],
+    root_findings: Sequence[AuditFindingInput],
     scratch_dir: Path,
     runner: CommandRunner,
     change_ref: str | None,
@@ -878,53 +1120,67 @@ def _audit_linked_evidence_kind(
             unit_label=child_unit,
             idempotency_key=f"scope-{audit_kind}-{rel_path}-{commit}",
         )
-        content = _git_show_optional(repo, commit, rel_path, runner=runner)
-        if content is None:
+        for idx, finding in enumerate(findings_by_path.get(rel_path, ()), start=1):
             driver.add_finding(
-                _audit_finding_payload(
-                    AuditFindingInput(
-                        unit_id=child_unit,
-                        rule="missing-evidence",
-                        location=rel_path,
-                        message=f"linked {audit_kind} artifact does not exist at {commit}",
-                        observed="missing file",
-                        expected=f"committed {audit_kind} file at {rel_path}",
-                    )
-                ),
-                idempotency_key=f"finding-missing-{rel_path}-{commit}",
+                _audit_finding_payload(finding),
+                idempotency_key=f"finding-{audit_kind}-{rel_path}-{idx}-{commit}",
             )
-            continue
-        if audit_kind == "tests" and _PROSE_COUPLED_RE.search(content):
-            driver.add_finding(
-                _audit_finding_payload(
-                    AuditFindingInput(
-                        unit_id=child_unit,
-                        rule="prose-coupled-test",
-                        location=rel_path,
-                        message="test reads spec prose or uses a tautological assertion instead of exercising governed behavior",
-                        observed="spec prose read or tautological assert in test source",
-                        expected="behavior-coupled test exercising implementation contract",
-                    )
-                ),
-                idempotency_key=f"finding-prose-{rel_path}-{commit}",
-            )
-        if audit_kind == "eval-evidence" and "threshold" not in content.lower():
-            driver.add_finding(
-                _audit_finding_payload(
-                    AuditFindingInput(
-                        unit_id=child_unit,
-                        rule="eval-threshold-missing",
-                        location=rel_path,
-                        message="eval definition omits an explicit threshold",
-                        observed="no threshold field in eval definition",
-                        expected="explicit threshold defining pass criterion",
-                    )
-                ),
-                idempotency_key=f"finding-eval-threshold-{rel_path}-{commit}",
-            )
+    for idx, finding in enumerate(root_findings, start=1):
+        driver.add_finding(
+            _audit_finding_payload(finding),
+            idempotency_key=f"finding-{audit_kind}-root-{idx}-{commit}",
+        )
 
     terminal = "approved" if driver.findings_count == 0 else "rejected"
     return driver.finish(terminal).to_dict()
+
+
+def _deterministic_evidence_findings(
+    *,
+    repo: Path,
+    commit: str,
+    audit_kind: str,
+    rel_path: str,
+    child_unit: str,
+    runner: CommandRunner,
+) -> list[AuditFindingInput]:
+    findings: list[AuditFindingInput] = []
+    content = _git_show_optional(repo, commit, rel_path, runner=runner)
+    if content is None:
+        findings.append(
+            AuditFindingInput(
+                unit_id=child_unit,
+                rule="missing-evidence",
+                location=rel_path,
+                message=f"linked {audit_kind} artifact does not exist at {commit}",
+                observed="missing file",
+                expected=f"committed {audit_kind} file at {rel_path}",
+            )
+        )
+        return findings
+    if audit_kind == "tests" and _PROSE_COUPLED_RE.search(content):
+        findings.append(
+            AuditFindingInput(
+                unit_id=child_unit,
+                rule="prose-coupled-test",
+                location=rel_path,
+                message="test reads spec prose or uses a tautological assertion instead of exercising governed behavior",
+                observed="spec prose read or tautological assert in test source",
+                expected="behavior-coupled test exercising implementation contract",
+            )
+        )
+    if audit_kind == "eval-evidence" and "threshold" not in content.lower():
+        findings.append(
+            AuditFindingInput(
+                unit_id=child_unit,
+                rule="eval-threshold-missing",
+                location=rel_path,
+                message="eval definition omits an explicit threshold",
+                observed="no threshold field in eval definition",
+                expected="explicit threshold defining pass criterion",
+            )
+        )
+    return findings
 
 
 def audit_evidence(
@@ -932,6 +1188,8 @@ def audit_evidence(
     node_or_spec: str,
     *,
     commit: str,
+    judgment: Mapping[str, Any] | None = None,
+    judgment_file: Path | None = None,
     scratch_dir: Path | None = None,
     runner: CommandRunner = default_runner,
     change_ref: str | None = None,
@@ -957,15 +1215,120 @@ def audit_evidence(
         resolved = (
             f"{node_dir}/{row.link}" if not row.link.startswith("spx/") else row.link
         )
-        if row.group_type.startswith("Test.") and resolved not in test_paths:
-            test_paths.append(resolved)
-        elif row.group_type == "Evaluate" and resolved not in eval_paths:
-            eval_paths.append(resolved)
+        norm_resolved = Path(resolved).as_posix()
+        if row.group_type.startswith("Test.") and norm_resolved not in test_paths:
+            test_paths.append(norm_resolved)
+        elif row.group_type == "Evaluate" and norm_resolved not in eval_paths:
+            eval_paths.append(norm_resolved)
+
+    all_evidence_paths = [*test_paths, *eval_paths]
+    if not all_evidence_paths:
+        raise VerificationError(
+            "empty_evidence_scope",
+            f"implementation-malleable Node {node_dir!r} at {commit} links 0 test or eval evidence paths; cannot seal an empty evidence audit",
+            detail={"node": node_dir, "path": spec_rel, "commit": commit},
+        )
+
+    resolved_judgment = (
+        judgment
+        if judgment is not None
+        else (
+            load_review_judgment(judgment_file) if judgment_file is not None else None
+        )
+    )
+    judged_paths, verifier_findings, verdict = _validate_audit_judgment(
+        resolved_judgment,
+        coverage_field="judgedPaths",
+        required_items=all_evidence_paths,
+        unread_code="unread_file",
+        context_label="audit evidence",
+    )
+
+    vf_by_path: dict[str, list[AuditFindingInput]] = {
+        rel: [] for rel in all_evidence_paths
+    }
+    unanchored_vf: list[AuditFindingInput] = []
+    for vf in verifier_findings:
+        matched_path: str | None = None
+        for rel in all_evidence_paths:
+            if (
+                vf.location == rel
+                or vf.location.startswith(f"{rel}:")
+                or vf.location.startswith(f"{rel}#")
+            ):
+                matched_path = rel
+                break
+        if matched_path is not None:
+            vf_by_path[matched_path].append(vf)
+        else:
+            unanchored_vf.append(vf)
+
+    test_findings_by_path: dict[str, list[AuditFindingInput]] = {}
+    eval_findings_by_path: dict[str, list[AuditFindingInput]] = {}
+    total_findings = 0
+
+    for rel_path in test_paths:
+        child_unit = f"evidence:tests:{rel_path}@{commit}"
+        det = _deterministic_evidence_findings(
+            repo=repo,
+            commit=commit,
+            audit_kind="tests",
+            rel_path=rel_path,
+            child_unit=child_unit,
+            runner=runner,
+        )
+        combined = _combine_audit_findings(
+            det, vf_by_path[rel_path], default_unit_id=child_unit
+        )
+        test_findings_by_path[rel_path] = combined
+        total_findings += len(combined)
+
+    for rel_path in eval_paths:
+        child_unit = f"evidence:eval-evidence:{rel_path}@{commit}"
+        det = _deterministic_evidence_findings(
+            repo=repo,
+            commit=commit,
+            audit_kind="eval-evidence",
+            rel_path=rel_path,
+            child_unit=child_unit,
+            runner=runner,
+        )
+        combined = _combine_audit_findings(
+            det, vf_by_path[rel_path], default_unit_id=child_unit
+        )
+        eval_findings_by_path[rel_path] = combined
+        total_findings += len(combined)
+
+    test_root_findings: list[AuditFindingInput] = []
+    eval_root_findings: list[AuditFindingInput] = []
+    if unanchored_vf:
+        target_kind = "tests" if test_paths else "eval-evidence"
+        target_root = f"evidence:{target_kind}:{spec_rel}@{commit}"
+        assigned = [
+            AuditFindingInput(
+                unit_id=target_root,
+                rule=vf.rule,
+                location=vf.location,
+                message=vf.message,
+                observed=vf.observed,
+                expected=vf.expected,
+                severity=vf.severity,
+            )
+            for vf in unanchored_vf
+        ]
+        if test_paths:
+            test_root_findings = assigned
+        else:
+            eval_root_findings = assigned
+        total_findings += len(assigned)
+
+    _assert_audit_verdict_matches(verdict, total_findings)
 
     def _run_in(work_dir: Path) -> dict[str, Any]:
         result: dict[str, Any] = {
             "node": node_dir,
             "malleability": malleability,
+            "judgedPaths": judged_paths,
             "testRun": None,
             "evalRun": None,
         }
@@ -977,6 +1340,8 @@ def audit_evidence(
                 commit=commit,
                 audit_kind="tests",
                 linked_paths=test_paths,
+                findings_by_path=test_findings_by_path,
+                root_findings=test_root_findings,
                 scratch_dir=work_dir / "test-run",
                 runner=runner,
                 change_ref=change_ref,
@@ -989,6 +1354,8 @@ def audit_evidence(
                 commit=commit,
                 audit_kind="eval-evidence",
                 linked_paths=eval_paths,
+                findings_by_path=eval_findings_by_path,
+                root_findings=eval_root_findings,
                 scratch_dir=work_dir / "eval-run",
                 runner=runner,
                 change_ref=change_ref,
@@ -1220,21 +1587,73 @@ def audit_decision(
     record_rel: str,
     *,
     commit: str,
+    judgment: Mapping[str, Any] | None = None,
+    judgment_file: Path | None = None,
     scratch_dir: Path | None = None,
-    authority_approved: bool = True,
+    authority_approved: bool | None = None,
     runner: CommandRunner = default_runner,
     change_ref: str | None = None,
 ) -> dict[str, Any]:
-    """Audit one whole pinned Decision Record (PDR or ADR) and seal one verification run."""
-    text = _git_show(repo, commit, record_rel, runner=runner)
-    kind = "pdr" if record_rel.endswith(".pdr.md") else "adr"
+    """Audit one whole pinned record and seal one verification run."""
+    norm_record = Path(record_rel).as_posix()
+    text = _git_show(repo, commit, norm_record, runner=runner)
+    kind = "pdr" if norm_record.endswith(".pdr.md") else "adr"
+
+    resolved_judgment = (
+        judgment
+        if judgment is not None
+        else (
+            load_review_judgment(judgment_file) if judgment_file is not None else None
+        )
+    )
+    judged_paths, verifier_findings, verdict = _validate_audit_judgment(
+        resolved_judgment,
+        coverage_field="judgedPaths",
+        required_items=[norm_record],
+        unread_code="unread_file",
+        context_label="audit decision",
+    )
+
+    if authority_approved is not None:
+        effective_authority = authority_approved
+    elif isinstance(resolved_judgment, Mapping) and isinstance(
+        resolved_judgment.get("authorityApproved"), bool
+    ):
+        effective_authority = resolved_judgment["authorityApproved"]
+    else:
+        effective_authority = True
+
+    root_unit = f"decision:{norm_record}@{commit}"
+    raw_findings = _check_decision_record(
+        repo,
+        norm_record,
+        commit,
+        text,
+        authority_approved=effective_authority,
+        runner=runner,
+    )
+    det_findings = [
+        AuditFindingInput(
+            unit_id=root_unit,
+            rule=rule,
+            location=loc,
+            message=msg,
+            observed=obs,
+            expected=exp,
+        )
+        for rule, loc, msg, obs, exp in raw_findings
+    ]
+    combined_findings = _combine_audit_findings(
+        det_findings, verifier_findings, default_unit_id=root_unit
+    )
+    _assert_audit_verdict_matches(verdict, len(combined_findings))
 
     def _run_in(work_dir: Path) -> dict[str, Any]:
         driver = VerificationRunDriver(
             repo=repo,
             verification_type="audit",
             scope_type="file",
-            scope=record_rel,
+            scope=norm_record,
             scratch_dir=work_dir,
             runner=runner,
             change_ref=change_ref,
@@ -1243,49 +1662,34 @@ def audit_decision(
         driver.start(
             {
                 "commit": commit,
-                "path": record_rel,
+                "path": norm_record,
                 "auditKind": kind,
                 "wholeRecordPin": hashlib.sha256(text.encode("utf-8")).hexdigest(),
             }
         )
-        root_unit = f"decision:{record_rel}@{commit}"
         driver.add_scope(
             _audit_scope_payload(
                 unit_id=root_unit,
-                subject=record_rel,
+                subject=norm_record,
                 audit_class="spec",
                 audit_kind=kind,
-                partition=record_rel,
+                partition=norm_record,
                 concern="whole-record-decision-audit",
-                judged_paths=[record_rel],
+                judged_paths=[norm_record],
             ),
             unit_label=root_unit,
             idempotency_key=f"scope-decision-{commit}",
         )
-        raw_findings = _check_decision_record(
-            repo,
-            record_rel,
-            commit,
-            text,
-            authority_approved=authority_approved,
-            runner=runner,
-        )
-        for idx, (rule, loc, msg, obs, exp) in enumerate(raw_findings, start=1):
+        for idx, finding in enumerate(combined_findings, start=1):
             driver.add_finding(
-                _audit_finding_payload(
-                    AuditFindingInput(
-                        unit_id=root_unit,
-                        rule=rule,
-                        location=loc,
-                        message=msg,
-                        observed=obs,
-                        expected=exp,
-                    )
-                ),
+                _audit_finding_payload(finding),
                 idempotency_key=f"finding-decision-{idx}-{commit}",
             )
-        terminal = "approved" if driver.findings_count == 0 else "rejected"
-        return driver.finish(terminal).to_dict()
+        sealed = driver.finish(verdict)
+        return {
+            **sealed.to_dict(),
+            "judgedPaths": judged_paths,
+        }
 
     if scratch_dir is not None:
         return _run_in(scratch_dir)
@@ -1481,7 +1885,11 @@ def validate_review_judgment(
         raw_line = raw_item.get("line")
         line_val: int | None = None
         if raw_line is not None:
-            if isinstance(raw_line, bool) or not isinstance(raw_line, int) or raw_line < 1:
+            if (
+                isinstance(raw_line, bool)
+                or not isinstance(raw_line, int)
+                or raw_line < 1
+            ):
                 raise VerificationError(
                     "invalid_judgment",
                     f"finding at index {idx} field 'line' must be a positive integer",
@@ -1655,7 +2063,9 @@ def review_run(
     resolved_judgment = (
         judgment
         if judgment is not None
-        else (load_review_judgment(judgment_file) if judgment_file is not None else None)
+        else (
+            load_review_judgment(judgment_file) if judgment_file is not None else None
+        )
     )
     judged_files, parsed_findings, verdict = validate_review_judgment(
         resolved_judgment,
@@ -1877,8 +2287,12 @@ def audit_close(
     """Read every declared file at close, verify audited bindings, and seal one Audit run."""
     apply_mod = _load_sibling("apply")
     try:
-        base_sha = git_run(["rev-parse", f"{base_commit}^{{commit}}"], repo=repo, runner=runner).strip()
-        commit_sha = git_run(["rev-parse", f"{commit}^{{commit}}"], repo=repo, runner=runner).strip()
+        base_sha = git_run(
+            ["rev-parse", f"{base_commit}^{{commit}}"], repo=repo, runner=runner
+        ).strip()
+        commit_sha = git_run(
+            ["rev-parse", f"{commit}^{{commit}}"], repo=repo, runner=runner
+        ).strip()
     except RuntimeCommandError as exc:
         raise VerificationError("invalid_commit", str(exc)) from exc
 
@@ -2051,7 +2465,9 @@ def audit_close(
                                 f"declared file {rel_path!r} presence differs between audited head {logged_sha} and {commit_sha}"
                             ),
                             observed="present" if target_text is not None else "absent",
-                            expected="present" if audited_text is not None else "absent",
+                            expected="present"
+                            if audited_text is not None
+                            else "absent",
                             severity="blocking",
                         )
                     ),
@@ -2065,9 +2481,7 @@ def audit_close(
                     rep.kind in apply_mod.MECHANICAL_REPAIR_KINDS
                     and rep.old_text in repaired_text
                 ):
-                    repaired_text = repaired_text.replace(
-                        rep.old_text, rep.new_text, 1
-                    )
+                    repaired_text = repaired_text.replace(rep.old_text, rep.new_text, 1)
 
             if repaired_text == target_text:
                 continue
@@ -2144,6 +2558,7 @@ def main(
         p.add_argument("target")
         p.add_argument("--repo", type=Path, required=True)
         p.add_argument("--commit", required=True)
+        p.add_argument("--judgment-file", type=Path, default=None)
         p.add_argument("--scratch-dir", type=Path, default=None)
         p.add_argument("--change", default=None)
 
@@ -2209,6 +2624,7 @@ def main(
                     args.repo,
                     args.target,
                     commit=args.commit,
+                    judgment_file=args.judgment_file,
                     scratch_dir=args.scratch_dir,
                     change_ref=args.change,
                     runner=runner,
@@ -2218,6 +2634,7 @@ def main(
                     args.repo,
                     args.target,
                     commit=args.commit,
+                    judgment_file=args.judgment_file,
                     scratch_dir=args.scratch_dir,
                     change_ref=args.change,
                     runner=runner,
@@ -2227,6 +2644,7 @@ def main(
                     args.repo,
                     args.target,
                     commit=args.commit,
+                    judgment_file=args.judgment_file,
                     scratch_dir=args.scratch_dir,
                     change_ref=args.change,
                     runner=runner,
