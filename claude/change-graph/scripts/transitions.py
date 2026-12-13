@@ -777,7 +777,10 @@ def _list_origin_change_refs(
             "git",
             "ls-remote",
             "origin",
+            f"refs/heads/refine/{num}",
+            f"refs/heads/refine/{num}-*",
             f"refs/heads/change/{num}",
+            f"refs/heads/change/{num}-*",
             f"refs/changes/{num}/*",
         ],
         cwd=repo,
@@ -787,10 +790,43 @@ def _list_origin_change_refs(
         detail = (proc.stderr or proc.stdout).strip()
         raise TransitionOperationError(
             "binding_read_failed",
-            f"listing origin refs for change/{num} failed: {detail}",
+            f"listing origin refs for refine/{num} failed: {detail}",
             detail={"change_number": num},
         )
     return _parse_ls_remote(proc.stdout)
+
+
+def _latest_cut_for_family(
+    origin_refs: Mapping[str, str], prefix: str
+) -> tuple[str, str] | None:
+    first = f"refs/heads/{prefix}"
+    pat = re.compile(re.escape(first) + r"-([1-9][0-9]*)$")
+    numbered: list[tuple[int, str, str]] = []
+    for ref_name, sha in origin_refs.items():
+        match = pat.fullmatch(ref_name)
+        if match is not None:
+            numbered.append((int(match.group(1)), ref_name, sha))
+    if numbered:
+        numbered.sort()
+        _, latest_ref, latest_sha = numbered[-1]
+        return latest_ref.removeprefix("refs/heads/"), latest_sha
+    if first in origin_refs:
+        return prefix, origin_refs[first]
+    return None
+
+
+def _resolve_truth_branch(
+    origin_refs: Mapping[str, str], num: str
+) -> tuple[str, str] | None:
+    """Resolve (short_branch_name, tip_sha) for the latest truth-branch cut.
+
+    Canonical refine/<N> cuts take precedence; legacy change/<N> cuts serve as read
+    fallback during cutover when origin holds no refine/<N> cut.
+    """
+    canonical = _latest_cut_for_family(origin_refs, f"refine/{num}")
+    if canonical is not None:
+        return canonical
+    return _latest_cut_for_family(origin_refs, f"change/{num}")
 
 
 def _origin_ref_sha(
@@ -961,10 +997,9 @@ def read_bindings(
             current_audited = expected
 
     if str(record.get("maturity")) == "Applicable" and current_audited is not None:
-        branch_full = f"refs/heads/change/{num}"
-        branch_short = f"change/{num}"
-        branch_sha = origin_refs.get(branch_full)
-        if branch_sha is None:
+        resolved = _resolve_truth_branch(origin_refs, num)
+        if resolved is None:
+            branch_short = f"refine/{num}"
             raise TransitionOperationError(
                 "binding_missing",
                 f"{branch_short} is missing on origin",
@@ -974,6 +1009,7 @@ def read_bindings(
                     "expected": current_audited,
                 },
             )
+        branch_short, branch_sha = resolved
         if branch_sha != current_audited:
             raise TransitionOperationError(
                 "binding_moved",
@@ -1230,11 +1266,13 @@ def apply_transition(
                     )
                 num = _change_number(ref)
                 origin_refs = _list_origin_change_refs(num, runner=runner, repo=repo)
-                branch_tip = origin_refs.get(f"refs/heads/change/{num}")
+                resolved = _resolve_truth_branch(origin_refs, num)
+                branch_label = resolved[0] if resolved is not None else f"refine/{num}"
+                branch_tip = resolved[1] if resolved is not None else None
                 if branch_tip != effective_reviewed:
                     raise TransitionOperationError(
                         "reviewed_not_tip",
-                        f"reviewed commit {effective_reviewed} is not the tip of change/{num} on origin",
+                        f"reviewed commit {effective_reviewed} is not the tip of {branch_label} on origin",
                         detail={
                             "ref": ref,
                             "reviewed": effective_reviewed,
@@ -1284,11 +1322,13 @@ def apply_transition(
                 )
             num = _change_number(ref)
             origin_refs = _list_origin_change_refs(num, runner=runner, repo=repo)
-            branch_tip = origin_refs.get(f"refs/heads/change/{num}")
+            resolved = _resolve_truth_branch(origin_refs, num)
+            branch_label = resolved[0] if resolved is not None else f"refine/{num}"
+            branch_tip = resolved[1] if resolved is not None else None
             if branch_tip != effective_audited:
                 raise TransitionOperationError(
                     "audited_not_tip",
-                    f"audited commit {effective_audited} is not the tip of change/{num} on origin",
+                    f"audited commit {effective_audited} is not the tip of {branch_label} on origin",
                     detail={
                         "ref": ref,
                         "audited": effective_audited,
@@ -1341,8 +1381,9 @@ def apply_transition(
         if target_maturity == "Proposed":
             num = _change_number(ref)
             origin_refs = _list_origin_change_refs(num, runner=runner, repo=repo)
-            branch_tip = origin_refs.get(f"refs/heads/change/{num}")
-            if branch_tip is not None:
+            resolved = _resolve_truth_branch(origin_refs, num)
+            if resolved is not None:
+                _, branch_tip = resolved
                 _push_immutable_binding(
                     ref,
                     num=num,
@@ -1427,8 +1468,9 @@ def apply_transition(
     elif transition == "abandoned":
         num = _change_number(ref)
         origin_refs = _list_origin_change_refs(num, runner=runner, repo=repo)
-        branch_tip = origin_refs.get(f"refs/heads/change/{num}")
-        if branch_tip is not None:
+        resolved = _resolve_truth_branch(origin_refs, num)
+        if resolved is not None:
+            _, branch_tip = resolved
             _push_immutable_binding(
                 ref,
                 num=num,
@@ -1524,9 +1566,9 @@ def decide_change(
             detail={"ref": ref, "lifecycle": cur_lifecycle},
         )
 
-    is_non_hotfix_root = record.get("parent") is None and not has_emergency_hotfix_marker(
-        str(record.get("body") or "")
-    )
+    is_non_hotfix_root = record.get(
+        "parent"
+    ) is None and not has_emergency_hotfix_marker(str(record.get("body") or ""))
     if is_non_hotfix_root:
         product = str(record.get("product") or "")
         cap = resolve_active_root_outcomes_limit(

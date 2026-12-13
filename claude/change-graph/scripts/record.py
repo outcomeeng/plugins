@@ -226,7 +226,7 @@ _FRAME_INFRA_RE: Final = re.compile(
     r"(?:none|`[^`\s]+`(?:, `[^`\s]+`)*)$"
 )
 _BINDING_RE: Final = re.compile(
-    r"(?<![\w-])(?:change|apply)/[1-9][0-9]*\b"
+    r"(?<![\w-])(?:refine|change|apply)/[1-9][0-9]*\b"
     r"|\brefs/changes/[1-9][0-9]*\b"
     r"|^\s*(?:- )?`?(?:reviewed|audited)`?:"
 )
@@ -852,7 +852,9 @@ def _check_intent(lines: Sequence[str]) -> list[FormFinding]:
     findings: list[FormFinding] = []
     items = [line.strip() for line in lines if line.strip().startswith("- ")]
     hotfix_items = [item for item in items if item.startswith(EMERGENCY_HOTFIX_PREFIX)]
-    core_items = [item for item in items if not item.startswith(EMERGENCY_HOTFIX_PREFIX)]
+    core_items = [
+        item for item in items if not item.startswith(EMERGENCY_HOTFIX_PREFIX)
+    ]
     prefixes = ("- Output:", "- Why:", "- Verification:")
     if len(core_items) != len(prefixes) or not all(
         item.startswith(prefix)
@@ -1021,14 +1023,33 @@ def _numbered_refs(refs: Mapping[str, str], prefix: str) -> list[tuple[int, str,
     return sorted(numbered)
 
 
+def _cuts_for_prefix(refs: Mapping[str, str], first: str) -> list[tuple[str, str]]:
+    cuts = [(first, refs[first])] if first in refs else []
+    return cuts + [(ref, head) for _, ref, head in _numbered_refs(refs, f"{first}-")]
+
+
 def _truth_cuts(
     repo_root: Path, number: int, *, runner: CommandRunner
 ) -> list[tuple[str, str]]:
-    """List (ref, head) of each cut of a Change's truth branch on origin, the latest last."""
-    first = f"refs/heads/change/{number}"
-    refs = _origin_refs(repo_root, first, f"{first}-*", runner=runner)
-    cuts = [(first, refs[first])] if first in refs else []
-    return cuts + [(ref, head) for _, ref, head in _numbered_refs(refs, f"{first}-")]
+    """List (ref, head) of each cut of a Change's truth branch on origin, the latest last.
+
+    Canonical refine/<N> cuts take precedence; legacy change/<N> cuts serve as read
+    fallback during cutover when origin holds no refine/<N> cut.
+    """
+    canonical = f"refs/heads/refine/{number}"
+    legacy = f"refs/heads/change/{number}"
+    refs = _origin_refs(
+        repo_root,
+        canonical,
+        f"{canonical}-*",
+        legacy,
+        f"{legacy}-*",
+        runner=runner,
+    )
+    canonical_cuts = _cuts_for_prefix(refs, canonical)
+    if canonical_cuts:
+        return canonical_cuts
+    return _cuts_for_prefix(refs, legacy)
 
 
 def _fetch(repo_root: Path, refs: Sequence[str], *, runner: CommandRunner) -> None:
@@ -1076,7 +1097,7 @@ def _check_truth_base(
     if cut is not None and cut[2] is not None and cut[2] == base:
         return []
     if cut is None:
-        stands = f"origin holds no change/{number}"
+        stands = f"origin holds no refine/{number}"
     else:
         stands = f"{cut[0].removeprefix('refs/heads/')} is cut from {cut[2]}"
     return [
@@ -1094,7 +1115,12 @@ def _keeps_review(
     """Return why a new base does not keep the review of a Sliced record, or None where it does."""
     cut = _latest_cut(repo_root, number, runner=runner)
     if cut is None or cut[2] != new_base:
-        return f"the latest cut of change/{number} is not cut from it"
+        branch_label = (
+            cut[0].removeprefix("refs/heads/")
+            if cut is not None
+            else f"refine/{number}"
+        )
+        return f"the latest cut of {branch_label} is not cut from it"
     _, head, base, default_head = cut
     prefix = f"refs/changes/{number}/reviewed/"
     reviews = _numbered_refs(

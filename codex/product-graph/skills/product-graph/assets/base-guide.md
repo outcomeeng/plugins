@@ -42,7 +42,7 @@ Precedence for session operation: Operator > this guide > methodology > Decision
 ## Verification
 
 - Write every artifact and every repair yourself. Never launch a subagent.
-- Request every Audit and Review by message from your Product's Advisor, which runs in its own session, judges directly, seals each verdict with the four `spx verification run` commands, and returns the run token.
+- Request every Audit and Review by message from your Product's Advisor, which runs in its own session, judges directly, seals each verdict with the four `spx verification run` commands, and returns the run token. Before sealing Close Audit on a merge commit, it inspects retained Probe artifacts and seals the Probe Verification Run (`spx verification run --verification-type probe`).
 - Pass the Advisor's run token whenever a skill accepts a Verifier token; if a skill would launch a Verifier without accepting a token, do not launch one. Proceed only after the Advisor seals `approved` with zero findings. Wait for both the Advisor and any CI review before merging.
 - Fix every valid blocking finding. If the same Audit or Review is rejected twice, send both verdicts to your overseer and follow their direction.
 - Never run evals. Where a Node or Decision Record has an `Evaluate` rule or Assertion, the Advisor audits it instead; never report a missing eval run as a finding.
