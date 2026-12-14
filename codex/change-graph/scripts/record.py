@@ -219,6 +219,9 @@ _SHA_RE: Final = re.compile(r"^[0-9a-f]{40}$")
 _NODE_SEG_RE: Final = re.compile(
     r"^(?P<index>NN|[1-9][0-9](?:[.][0-9]{2})*)-(?P<slug>[a-z][a-z0-9]*(?:-[a-z0-9]+)*)[.](?P<kind>[a-z]+)$"
 )
+_NODE_PATH_IN_TEXT_RE: Final = re.compile(
+    r"\bspx(?:/(?:NN|[1-9][0-9](?:[.][0-9]{2})*)-[a-z][a-z0-9]*(?:-[a-z0-9]+)*[.](?:product|substrate|capability|domain|interface|surface|variant))+\b"
+)
 _FRAME_LINE_RE: Final = re.compile(r"^- `(?P<path>[^`\s]+)`:(?P<decision>.*)$")
 _FRAME_NONE_RE: Final = re.compile(r"^- none(?::(?P<reason>.*))?$")
 _FRAME_INFRA_RE: Final = re.compile(
@@ -1305,6 +1308,142 @@ def _extract_statement_output(body: str) -> str:
     return ""
 
 
+def _extract_node_paths(text: str) -> frozenset[str]:
+    return frozenset(_NODE_PATH_IN_TEXT_RE.findall(text))
+
+
+def _extract_frame_node_paths(body: str) -> frozenset[str]:
+    found: set[str] = set()
+    for name, sec_lines in _extract_sections(body):
+        if name != FRAME_SECTION:
+            continue
+        for raw_line in sec_lines:
+            match = _FRAME_LINE_RE.match(raw_line.strip())
+            if match is not None:
+                found.update(_NODE_PATH_IN_TEXT_RE.findall(match.group("path")))
+    return frozenset(found)
+
+
+def is_shell_parent_restated_output(
+    parent_body: str, child_body: str
+) -> tuple[bool, str]:
+    """Return True when a sole Child's Output restates a root Parent's Output on the same Nodes."""
+    p_out = _extract_statement_output(parent_body)
+    c_out = _extract_statement_output(child_body)
+    if not p_out or not c_out:
+        return False, ""
+    p_nodes = _extract_node_paths(p_out) | _extract_frame_node_paths(parent_body)
+    c_nodes = _extract_node_paths(c_out) | _extract_frame_node_paths(child_body)
+    if p_nodes and c_nodes and p_nodes != c_nodes:
+        return False, ""
+    p_prose = _substantive_tokens(_NODE_PATH_IN_TEXT_RE.sub(" ", p_out))
+    c_prose = _substantive_tokens(_NODE_PATH_IN_TEXT_RE.sub(" ", c_out))
+    p_full = _substantive_tokens(p_out)
+    c_full = _substantive_tokens(c_out)
+    prose_j = (
+        len(p_prose & c_prose) / len(p_prose | c_prose) if (p_prose and c_prose) else 0.0
+    )
+    full_j = (
+        len(p_full & c_full) / len(p_full | c_full) if (p_full and c_full) else 0.0
+    )
+    same_nodes = bool(p_nodes) and p_nodes == c_nodes
+    child_has_frame = any(name == FRAME_SECTION for name, _ in _extract_sections(child_body))
+    if same_nodes and max(prose_j, full_j) >= DUPLICATE_JACCARD_THRESHOLD:
+        return True, f"same Nodes {sorted(p_nodes)}, Jaccard={max(prose_j, full_j):.2f}"
+    if not p_nodes and child_has_frame and prose_j >= DUPLICATE_JACCARD_THRESHOLD:
+        return True, f"restated framed Output, Jaccard={prose_j:.2f}"
+    return False, ""
+
+
+def _check_shell_parent_restated_output(
+    store: ChangeStore,
+    *,
+    parent_ref: str,
+    child_body: str,
+    child_ref: str | None = None,
+    is_published: bool = False,
+) -> list[FormFinding]:
+    try:
+        parent_rec = store.read_record(
+            parent_ref, include_history=False, include_transitions=False
+        )["record"]
+    except ChangeStoreError:
+        return []
+    parent_body = str(parent_rec.get("body") or "")
+    if parent_rec.get("parent") is not None or has_emergency_hotfix_marker(parent_body):
+        return []
+    restated, detail = is_shell_parent_restated_output(parent_body, child_body)
+    if not restated:
+        return []
+    listed = store.list_children(parent_ref)
+    if listed.get("partial"):
+        raise ChangeStoreError(
+            "partial_read",
+            f"child listing for {parent_ref!r} was partial; cannot verify shell-Parent guard",
+        )
+    active_children = [
+        c for c in listed.get("children", ()) if c.get("lifecycle") != "Abandoned"
+    ]
+    if child_ref is not None:
+        if any(c.get("ref") != child_ref for c in active_children):
+            return []
+    elif is_published:
+        if len(active_children) > 1:
+            return []
+    elif active_children:
+        return []
+    return [
+        FormFinding(
+            rule="outcome-parent-required",
+            location="front-matter.parent",
+            detail=(
+                f"outcome-parent-required: {parent_ref} is a single-Child shell Parent "
+                f"whose sole Child restates its Output ({detail}); frame a broader Outcome "
+                "Parent or authorize a single-PR emergency hotfix"
+            ),
+        )
+    ]
+
+
+def _check_shell_root_against_sole_child(
+    store: ChangeStore, *, root_ref: str, root_body: str
+) -> list[FormFinding]:
+    if has_emergency_hotfix_marker(root_body):
+        return []
+    listed = store.list_children(root_ref)
+    if listed.get("partial"):
+        raise ChangeStoreError(
+            "partial_read",
+            f"child listing for {root_ref!r} was partial; cannot verify shell-Parent guard",
+        )
+    active = [
+        c for c in listed.get("children", ()) if c.get("lifecycle") != "Abandoned"
+    ]
+    if len(active) != 1:
+        return []
+    try:
+        sole_child = store.read_record(
+            str(active[0]["ref"]), include_history=False, include_transitions=False
+        )["record"]
+    except ChangeStoreError:
+        return []
+    restated, detail = is_shell_parent_restated_output(
+        root_body, str(sole_child.get("body") or "")
+    )
+    if not restated:
+        return []
+    return [
+        FormFinding(
+            rule="outcome-parent-required",
+            location=INTENT_SECTION,
+            detail=(
+                f"outcome-parent-required: {root_ref} is a single-Child shell Parent "
+                f"whose sole Child {active[0]['ref']} restates its Output ({detail})"
+            ),
+        )
+    ]
+
+
 def _resolve_text_argument(
     inline: str | None,
     file_path: Path | None,
@@ -1541,6 +1680,7 @@ def check_draft(
     store: ChangeStore | None = None,
     allow_duplicate: bool = False,
     emergency_hotfix: bool = False,
+    child_ref: str | None = None,
     runner: CommandRunner = default_runner,
 ) -> FormCheckResult:
     """Run standard form check plus creation-only guards on unpublished Drafts."""
@@ -1582,6 +1722,24 @@ def check_draft(
     if any(item.rule == "old-form" for item in result.findings):
         return result
     if not is_unpublished:
+        if (
+            store is not None
+            and isinstance(parent, str)
+            and CHANGE_REF_RE.fullmatch(parent)
+        ):
+            extra = _check_shell_parent_restated_output(
+                store,
+                parent_ref=parent,
+                child_body=effective_draft.body,
+                child_ref=child_ref,
+                is_published=True,
+            )
+            if extra:
+                return FormCheckResult(
+                    passed=False,
+                    findings=[*result.findings, *extra],
+                    frame_nodes=result.frame_nodes,
+                )
         return result
 
     findings: list[FormFinding] = []
@@ -1621,6 +1779,12 @@ def check_draft(
             store=store,
         )
         findings.extend(parent_findings)
+        if store is not None:
+            findings.extend(
+                _check_shell_parent_restated_output(
+                    store, parent_ref=parent, child_body=effective_draft.body
+                )
+            )
 
     if store is not None:
         dup_findings, duplicate_check_partial = _check_duplicate_open_change(
@@ -1742,6 +1906,15 @@ def record_new_change(
                 "parent-match-rationale",
                 parent_findings[0].detail,
                 findings=parent_findings,
+            )
+        shell_findings = _check_shell_parent_restated_output(
+            store, parent_ref=str(parent), child_body=normalized_draft.body
+        )
+        if shell_findings:
+            raise RecordOperationError(
+                "outcome-parent-required",
+                shell_findings[0].detail,
+                findings=shell_findings,
             )
 
     # 4. wip-limit
@@ -1902,6 +2075,23 @@ def publish_change_revision(
                     ),
                 )
             )
+        if isinstance(merged.get("parent"), str) and CHANGE_REF_RE.fullmatch(
+            str(merged["parent"])
+        ):
+            findings.extend(
+                _check_shell_parent_restated_output(
+                    store,
+                    parent_ref=str(merged["parent"]),
+                    child_body=str(target_body),
+                    child_ref=ref,
+                )
+            )
+        elif merged.get("parent") is None:
+            findings.extend(
+                _check_shell_root_against_sole_child(
+                    store, root_ref=ref, root_body=str(target_body)
+                )
+            )
         sections = {name for name, _ in _extract_sections(check_draft.body)}
         if (
             repo_root is not None
@@ -1967,6 +2157,7 @@ def main(
     check_p.add_argument("--root", type=Path, required=True)
     check_p.add_argument("--draft", type=Path, required=True)
     check_p.add_argument("--published", type=Path, default=None)
+    check_p.add_argument("--ref", type=str, default=None)
     check_p.add_argument("--operator-instruction", type=str, default=None)
     check_p.add_argument("--operator-instruction-file", type=Path, default=None)
     check_p.add_argument("--parent-rationale", type=str, default=None)
@@ -2033,6 +2224,7 @@ def main(
                 store=active_store,
                 allow_duplicate=args.allow_duplicate,
                 emergency_hotfix=args.emergency_hotfix,
+                child_ref=args.ref,
                 runner=runner,
             )
             print(json.dumps(result.to_dict(), indent=2, sort_keys=True))

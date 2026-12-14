@@ -582,6 +582,18 @@ def _git_show_optional(
         return None
 
 
+def _git_object_exists(
+    repo: Path, commit: str, rel_path: str, *, runner: CommandRunner
+) -> None:
+    try:
+        git_run(["cat-file", "-e", f"{commit}:{rel_path}"], repo=repo, runner=runner)
+    except RuntimeCommandError as exc:
+        raise VerificationError(
+            "missing_subject",
+            f"cannot read {rel_path} at commit {commit}: {exc}",
+        ) from exc
+
+
 def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
@@ -2109,7 +2121,7 @@ def review_run(
         for idx, (status_code, rel) in enumerate(changed_entries, start=1):
             is_deleted = status_code == "D"
             if not is_deleted:
-                _git_show(repo, head_sha, rel, runner=runner)
+                _git_object_exists(repo, head_sha, rel, runner=runner)
                 read_files.append(rel)
 
             file_findings = anchored_by_path.get(rel, [])
@@ -2409,6 +2421,14 @@ def audit_close(
                 "readFiles": read_files,
             }
 
+        sync_base_sha = apply_mod._resolve_sync_base_sha(
+            repo,
+            target_sha=commit_sha,
+            base_sha=base_sha,
+            base_branch_ref=None,
+            runner=runner,
+        )
+
         for idx, rel_path in enumerate(declared_files, start=1):
             audited_text = _git_show_optional(repo, logged_sha, rel_path, runner=runner)
             target_text = _git_show_optional(repo, commit_sha, rel_path, runner=runner)
@@ -2432,10 +2452,9 @@ def audit_close(
                 idempotency_key=f"close-file-{idx}-{commit_sha}",
             )
 
-            if audited_text == target_text:
-                continue
-
             if apply_mod._DECISION_RECORD_RE.search(rel_path) is not None:
+                if audited_text == target_text:
+                    continue
                 driver.add_finding(
                     _audit_finding_payload(
                         AuditFindingInput(
@@ -2454,7 +2473,39 @@ def audit_close(
                 )
                 continue
 
-            if audited_text is None or target_text is None:
+            if audited_text == target_text and sync_base_sha is None:
+                continue
+
+            baseline_text, merge_conflict = apply_mod._resolve_merged_declared_baseline(
+                repo,
+                base_sha=base_sha,
+                sync_base_sha=sync_base_sha,
+                rel_path=rel_path,
+                audited_text=audited_text,
+                runner=runner,
+            )
+            if merge_conflict:
+                driver.add_finding(
+                    _audit_finding_payload(
+                        AuditFindingInput(
+                            unit_id=child_unit,
+                            rule="declared_file_modified",
+                            location=rel_path,
+                            message=(
+                                f"3-way merge conflict on declared file {rel_path!r} between audited head {logged_sha} and {sync_base_sha}"
+                            ),
+                            observed=f"merge conflict at {commit_sha}",
+                            expected=f"clean 3-way merge or byte-identical to audited head {logged_sha}",
+                            severity="blocking",
+                        )
+                    ),
+                    idempotency_key=f"close-finding-{idx}-{commit_sha}",
+                )
+                continue
+
+            if baseline_text is None and target_text is None:
+                continue
+            if baseline_text is None or target_text is None:
                 driver.add_finding(
                     _audit_finding_payload(
                         AuditFindingInput(
@@ -2466,7 +2517,7 @@ def audit_close(
                             ),
                             observed="present" if target_text is not None else "absent",
                             expected="present"
-                            if audited_text is not None
+                            if baseline_text is not None
                             else "absent",
                             severity="blocking",
                         )
@@ -2475,7 +2526,7 @@ def audit_close(
                 )
                 continue
 
-            repaired_text = audited_text
+            repaired_text = baseline_text
             for rep in repairs_by_path.get(rel_path, ()):
                 if (
                     rep.kind in apply_mod.MECHANICAL_REPAIR_KINDS

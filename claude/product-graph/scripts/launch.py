@@ -17,7 +17,7 @@ from runtime import CommandRunner, default_runner
 LAUNCHED_ROLES = frozenset({"author", "fixer", "verifier", "applier"})
 AGENT_FOR_ROLE: dict[str, str] = {
     "author": "author",
-    "fixer": "author",
+    "fixer": "fixer",
     "verifier": "verifier",
     "applier": "applier",
 }
@@ -135,7 +135,7 @@ def assemble_fixer_prompt(
     change_context_script: Path | None = None,
     runner: CommandRunner = default_runner,
 ) -> LaunchPrompt:
-    """Assemble a Fixer prompt by reusing the Author prompt and adding earlier Round artifacts and verdicts."""
+    """Assemble a Fixer launch prompt for the dedicated fixer agent with earlier Round artifacts and verdicts appended."""
     if not earlier_artifacts.strip():
         raise ValueError("Fixer launch requires non-empty earlier_artifacts")
     if not earlier_verdicts.strip():

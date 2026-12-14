@@ -1,6 +1,6 @@
 name = "applier"
 description = "Applies one claimed Applicable Change from the isolated launch prompt assembled by /product-graph context launch."
-model = "gpt-6-astra"
+model = "gpt-6.3-astra"
 model_reasoning_effort = "high"
 web_search = "disabled"
 developer_instructions = """Follow `AGENTS.md` and the target, Claim, latest Handoff, Role rules, and Application Context delivered in the launch prompt assembled by `/product-graph context launch`.

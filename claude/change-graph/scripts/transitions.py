@@ -31,7 +31,7 @@ def _load_sibling(stem: str) -> Any:
 
 
 if TYPE_CHECKING:
-    from record import has_emergency_hotfix_marker
+    from record import has_emergency_hotfix_marker, is_shell_parent_restated_output
     from runtime import CommandRunner, default_runner
     from store import (
         INVESTMENTS,
@@ -41,11 +41,13 @@ if TYPE_CHECKING:
         PRIORITIES,
         TRANSITION_KINDS,
         ChangeStore,
+        ChangeStoreError,
         open_store,
     )
 else:
     _rec = _load_sibling("record")
     has_emergency_hotfix_marker = _rec.has_emergency_hotfix_marker
+    is_shell_parent_restated_output = _rec.is_shell_parent_restated_output
     _rt = _load_sibling("runtime")
     CommandRunner = _rt.CommandRunner
     default_runner = _rt.default_runner
@@ -57,6 +59,7 @@ else:
     PRIORITIES = _st.PRIORITIES
     TRANSITION_KINDS = _st.TRANSITION_KINDS
     ChangeStore = _st.ChangeStore
+    ChangeStoreError = _st.ChangeStoreError
     open_store = _st.open_store
 
 TERMINAL_LIFECYCLES: Final[frozenset[str]] = frozenset({"Applied", "Abandoned"})
@@ -1226,6 +1229,86 @@ def apply_transition(
                 ),
                 detail={"ref": ref, "target_maturity": target_maturity},
             )
+        if (
+            target_maturity == "Sliced"
+            and is_parent
+            and record.get("parent") is None
+            and not has_emergency_hotfix_marker(str(record.get("body") or ""))
+        ):
+            active_children = [
+                c for c in children if c.get("lifecycle") != "Abandoned"
+            ]
+            if len(active_children) == 1:
+                try:
+                    sole_child_rec = store.read_record(
+                        str(active_children[0]["ref"]),
+                        include_history=False,
+                        include_transitions=False,
+                    )["record"]
+                except ChangeStoreError:
+                    sole_child_rec = None
+                if sole_child_rec is not None:
+                    restated, detail = is_shell_parent_restated_output(
+                        str(record.get("body") or ""),
+                        str(sole_child_rec.get("body") or ""),
+                    )
+                    if restated:
+                        raise TransitionOperationError(
+                            "outcome_parent_required",
+                            (
+                                f"single-Child shell Parent {ref} cannot advance to Sliced "
+                                f"because sole Child {active_children[0]['ref']} restates its Output ({detail})"
+                            ),
+                            detail={
+                                "ref": ref,
+                                "child": active_children[0]["ref"],
+                                "target_maturity": target_maturity,
+                            },
+                        )
+        if (
+            target_maturity in ("Sliced", "Applicable")
+            and not is_parent
+            and isinstance(record.get("parent"), str)
+            and str(record.get("parent")).strip()
+        ):
+            parent_ref = str(record["parent"]).strip()
+            parent_rec: dict[str, Any] | None = None
+            try:
+                parent_rec = store.read_record(
+                    parent_ref, include_history=False, include_transitions=False
+                )["record"]
+            except ChangeStoreError:
+                parent_rec = None
+            if (
+                parent_rec is not None
+                and parent_rec.get("parent") is None
+                and not has_emergency_hotfix_marker(str(parent_rec.get("body") or ""))
+            ):
+                restated, detail = is_shell_parent_restated_output(
+                    str(parent_rec.get("body") or ""),
+                    str(record.get("body") or ""),
+                )
+                if restated:
+                    parent_children = _children_of(store, parent_ref)
+                    active_siblings = [
+                        c for c in parent_children if c.get("lifecycle") != "Abandoned"
+                    ]
+                    if (
+                        len(active_siblings) == 1
+                        and active_siblings[0].get("ref") == ref
+                    ):
+                        raise TransitionOperationError(
+                            "outcome_parent_required",
+                            (
+                                f"sole Child {ref} of single-Child shell Parent {parent_ref} "
+                                f"cannot advance to {target_maturity} ({detail})"
+                            ),
+                            detail={
+                                "ref": ref,
+                                "parent": parent_ref,
+                                "target_maturity": target_maturity,
+                            },
+                        )
         if tgt_idx >= MATURITIES.index("Framed"):
             missing_priority = [
                 key

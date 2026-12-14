@@ -32,7 +32,7 @@ BUNDLED_BASE_GUIDE: Final = (
     / "skills"
     / "product-graph"
     / "assets"
-    / "base-guide.md"
+    / "base-guide.tmpl"
 )
 
 _HARNESS_OPEN_RE: Final = re.compile(r"^[ \t]*<!-- harness:(claude|agy) -->[ \t]*$")
@@ -187,7 +187,7 @@ def scan_privacy(raw: bytes, *, filename: str, start_line: int = 1) -> list[Priv
     return findings
 
 
-def split_base_guide(raw: bytes, *, filename: str = "base-guide.md") -> BaseGuideParts:
+def split_base_guide(raw: bytes, *, filename: str = "base-guide.tmpl") -> BaseGuideParts:
     """Split a Base Guide into harness-neutral common prefix, Claude spans, and Antigravity spans."""
     try:
         text = raw.decode("utf-8")
@@ -413,7 +413,7 @@ def parse_product_part_source(
     return declared_visibility, body[heading_offset:], heading_line
 
 
-def expected_base_prefix(base_guide_bytes: bytes, *, filename: str = "base-guide.md") -> bytes:
+def expected_base_prefix(base_guide_bytes: bytes, *, filename: str = "base-guide.tmpl") -> bytes:
     """Return the normalized harness-neutral common Base Guide prefix preceding `## This repository`."""
     return split_base_guide(base_guide_bytes, filename=filename).common_prefix
 
@@ -441,7 +441,7 @@ def render_root_guide(
     base_guide_bytes: bytes,
     product_part_bytes: bytes,
     *,
-    filename: str = "base-guide.md",
+    filename: str = "base-guide.tmpl",
 ) -> bytes:
     """Render canonical AGENTS.md from a Base Guide and verbatim Product Part."""
     parts = split_base_guide(base_guide_bytes, filename=filename)

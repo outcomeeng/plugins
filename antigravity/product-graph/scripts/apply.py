@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,6 +43,14 @@ MALLEABILITY_LEVELS: frozenset[str] = frozenset(
 MECHANICAL_REPAIR_KINDS: frozenset[str] = frozenset(
     {"path", "link", "typo", "stated-wording", "renamed-identifier"}
 )
+DEFAULT_MAX_CHANGESET_FILES = 20
+DEFAULT_MAX_CHANGESET_DIFF_LINES = 600
+_DECLARED_LOCKFILES = frozenset({"uv.lock", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "Cargo.lock", "poetry.lock", "Gemfile.lock", "composer.lock", "flake.lock"})
+_OVERRIDE_AUTHORITIES = frozenset({"overseer", "operator"})
+_SELF_APPROVER_MARKERS = ("author", "contributor", "applier", "self")
+_PLACEHOLDER_OVERRIDE_REFS = frozenset({"none", "n/a", "na", "todo", "tbd", "yes", "true", "override", "ok", "approved", "bypass"})
+_OVERRIDE_REF_RE = re.compile(r"^(?:https://\S+|msg_[A-Za-z0-9_-]{4,}|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+|[A-Za-z0-9][A-Za-z0-9_.:/#-]{5,})$")
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 _CONVENTIONAL_SUBJECT_RE = re.compile(
     r"^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)"
@@ -1026,6 +1035,149 @@ class PullRequestResult:
         }
 
 
+@dataclass(frozen=True)
+class ChangesetSizeResult:
+    """Result of checking a Changeset's file count and net diff lines against configured limits."""
+
+    admitted: bool
+    changed_files: int
+    net_diff_lines: int
+    max_files: int
+    max_diff_lines: int
+    head_sha: str
+    reason: str | None = None
+
+
+def _validate_size_limit(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ApplyError(f"{label} must be a positive integer >= 1, got {value!r}", code="invalid_changeset_config")
+    return int(value)
+
+
+def _validate_declared_lockfile(entry: Any, path: Path) -> str:
+    if not isinstance(entry, str) or not entry.strip():
+        raise ApplyError(f"invalid excluded_lockfiles entry in {path}: {entry!r}", code="invalid_changeset_config")
+    norm = entry.strip().replace("\\", "/")
+    base = Path(norm).name
+    if norm.startswith("/") or ".." in norm.split("/") or any(c in "*?[]" for c in norm) or (
+        base not in _DECLARED_LOCKFILES and not base.endswith((".lock", "-lock.yaml", "-lock.json"))
+    ):
+        raise ApplyError(f"invalid excluded_lockfiles entry {norm!r} in {path}", code="invalid_changeset_config")
+    return norm
+
+
+def _load_changeset_size_config(
+    repo: Path, *, orchestration_config: Path | None = None, max_files: int | None = None, max_diff_lines: int | None = None
+) -> tuple[int, int, frozenset[str]]:
+    lim_files, lim_lines, lockfiles = DEFAULT_MAX_CHANGESET_FILES, DEFAULT_MAX_CHANGESET_DIFF_LINES, _DECLARED_LOCKFILES
+    cfg = orchestration_config
+    if cfg is not None and not cfg.is_file():
+        raise ApplyError(f"orchestration config {cfg} does not exist", code="invalid_changeset_config")
+    if cfg is None:
+        wt_cfg = repo.parent.parent / "orchestration.toml"
+        cfg = repo / "orchestration.toml" if (repo / "orchestration.toml").is_file() else (wt_cfg if repo.parent.name == "worktrees" and wt_cfg.is_file() else None)
+    if cfg is not None:
+        try:
+            cs = tomllib.loads(cfg.read_text(encoding="utf-8")).get("changeset")
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise ApplyError(f"failed to parse {cfg}: {exc}", code="invalid_changeset_config") from exc
+        if cs is not None:
+            if not isinstance(cs, Mapping):
+                raise ApplyError(f"[changeset] in {cfg} must be a table", code="invalid_changeset_config")
+            if "max_files" in cs:
+                lim_files = _validate_size_limit(cs["max_files"], f"[changeset].max_files in {cfg}")
+            if "max_diff_lines" in cs:
+                lim_lines = _validate_size_limit(cs["max_diff_lines"], f"[changeset].max_diff_lines in {cfg}")
+            if "excluded_lockfiles" in cs:
+                if not isinstance(cs["excluded_lockfiles"], list):
+                    raise ApplyError(f"[changeset].excluded_lockfiles in {cfg} must be a list", code="invalid_changeset_config")
+                lockfiles = frozenset(_validate_declared_lockfile(item, cfg) for item in cs["excluded_lockfiles"])
+    if max_files is not None:
+        lim_files = _validate_size_limit(max_files, "max_files")
+    if max_diff_lines is not None:
+        lim_lines = _validate_size_limit(max_diff_lines, "max_diff_lines")
+    return lim_files, lim_lines, lockfiles
+
+
+def _validate_changeset_override(override: Mapping[str, Any] | Path | str | None, expected_head_sha: str) -> tuple[bool, str]:
+    if override is None:
+        return False, "no override provided"
+    raw: Any = override
+    if isinstance(override, Path):
+        try:
+            raw = json.loads(override.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return False, f"unreadable override file: {exc}"
+    if not isinstance(raw, Mapping):
+        return False, "override must be a structured JSON record"
+    authority = str(raw.get("authority") or "").strip().lower()
+    approver = str(raw.get("approver") or "").strip()
+    ref = str(raw.get("record_ref") or "").strip()
+    reason = str(raw.get("reason") or "").strip()
+    pin = str(raw.get("head_sha") or "").strip().lower()
+    if authority not in _OVERRIDE_AUTHORITIES:
+        return False, f"override authority must be 'overseer' or 'operator', got {authority!r}"
+    if not approver or (authority == "overseer" and any(t in approver.lower() for t in _SELF_APPROVER_MARKERS)):
+        return False, f"invalid override approver {approver!r}"
+    if not ref or ref.lower() in _PLACEHOLDER_OVERRIDE_REFS or _OVERRIDE_REF_RE.match(ref) is None:
+        return False, f"invalid override record_ref {ref!r}"
+    if len(reason) < 8:
+        return False, "override reason must be substantive (>= 8 chars)"
+    if _HEX40_RE.match(pin) is None or pin != expected_head_sha.lower():
+        return False, f"override head_sha {pin!r} does not match head {expected_head_sha}"
+    return True, f"approved by {authority} ({approver}, {ref})"
+
+
+def _is_retained_probe_transcript(rel_path: str) -> bool:
+    """Return True only for retained Probe transcript paths under the Product Tree."""
+    norm = rel_path.replace("\\", "/")
+    if norm.startswith("/"):
+        return False
+    parts = [p for p in norm.split("/") if p]
+    if len(parts) < 3 or parts[0] != _TREE_ROOT_NAME or ".." in parts:
+        return False
+    for idx in range(1, len(parts) - 1):
+        if parts[idx] != "probes":
+            continue
+        tail = parts[idx + 1 :]
+        if tail[-1] == "transcript.log" or "transcripts" in tail[:-1]:
+            return True
+    return False
+
+
+def check_changeset_size(
+    repo: Path, *, base_ref: str, head_ref: str = "HEAD", max_files: int | None = None,
+    max_diff_lines: int | None = None, oversized_override: Mapping[str, Any] | Path | str | None = None,
+    orchestration_config: Path | None = None, runner: CommandRunner = default_runner,
+) -> ChangesetSizeResult:
+    """Measure <merge_base>..<head> file count and net diff lines against configured limits."""
+    lim_files, lim_lines, lockfiles = _load_changeset_size_config(
+        repo, orchestration_config=orchestration_config, max_files=max_files, max_diff_lines=max_diff_lines
+    )
+    base_sha = _git_checked(["rev-parse", "--verify", base_ref], repo=repo, runner=runner).strip()
+    head_sha = _git_checked(["rev-parse", "--verify", head_ref], repo=repo, runner=runner).strip()
+    merge_base = _git_checked(["merge-base", base_sha, head_sha], repo=repo, runner=runner).strip()
+    out = _git_checked(["-c", "core.quotePath=false", "diff", "--numstat", "--no-renames", f"{merge_base}..{head_sha}"], repo=repo, runner=runner)
+    changed_files = net_diff_lines = 0
+    for line in out.splitlines():
+        parts = line.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        added_s, deleted_s, rel_path = parts
+        if _is_retained_probe_transcript(rel_path):
+            continue
+        changed_files += 1
+        if rel_path not in lockfiles and Path(rel_path).name not in lockfiles and added_s != "-" and deleted_s != "-":
+            net_diff_lines += int(added_s) + int(deleted_s)
+    if changed_files <= lim_files and net_diff_lines <= lim_lines:
+        return ChangesetSizeResult(True, changed_files, net_diff_lines, lim_files, lim_lines, head_sha)
+    ov_ok, ov_note = _validate_changeset_override(oversized_override, head_sha)
+    if ov_ok:
+        return ChangesetSizeResult(True, changed_files, net_diff_lines, lim_files, lim_lines, head_sha, ov_note)
+    reason = f"oversized_changeset: {changed_files} changed files (limit {lim_files}), {net_diff_lines} net diff lines (limit {lim_lines}); {ov_note}. Run `review coherence` to sequence a split or obtain an explicit Overseer or Operator override."
+    return ChangesetSizeResult(False, changed_files, net_diff_lines, lim_files, lim_lines, head_sha, reason)
+
+
 def open_and_watch_pr(
     repo: Path,
     *,
@@ -1040,6 +1192,10 @@ def open_and_watch_pr(
     scratch_dir: Path,
     product_part_file: Path | None = None,
     policy: ProductPartPolicy | None = None,
+    oversized_override: Mapping[str, Any] | Path | str | None = None,
+    max_files: int | None = None,
+    max_diff_lines: int | None = None,
+    orchestration_config: Path | None = None,
     runner: CommandRunner = default_runner,
 ) -> PullRequestResult:
     """Push with explicit refspec, open a ready PR via body file, and watch checks once."""
@@ -1070,6 +1226,10 @@ def open_and_watch_pr(
     resolved_base = (
         base_branch if base_branch is not None else resolved_policy.default_branch
     )
+    size_base_ref = f"origin/{resolved_base}" if _resolve_commit_optional(repo, f"origin/{resolved_base}", runner=runner) is not None else resolved_base
+    sr = check_changeset_size(repo, base_ref=size_base_ref, head_ref="HEAD", max_files=max_files, max_diff_lines=max_diff_lines, oversized_override=oversized_override, orchestration_config=orchestration_config, runner=runner)
+    if not sr.admitted:
+        raise ApplyError(sr.reason or "oversized_changeset", code="oversized_changeset")
     push_refspec = f"HEAD:refs/heads/{branch}"
 
     push_proc = _git(["push", "-u", "origin", push_refspec], repo=repo, runner=runner)
@@ -1784,10 +1944,19 @@ def merge_through_gates(
         )
 
     if merge_readiness.declared_files_gate is not None:
+        sync_base_ref = (
+            f"origin/{resolved_policy.default_branch}"
+            if _resolve_commit_optional(
+                repo, f"origin/{resolved_policy.default_branch}", runner=runner
+            )
+            is not None
+            else resolved_policy.default_branch
+        )
         dfg_result = check_declared_files_gate(
             repo,
             target_commit=head_sha,
             gate_input=merge_readiness.declared_files_gate,
+            base_branch_ref=sync_base_ref,
             runner=runner,
         )
         if dfg_result.status != "passed":
@@ -2243,11 +2412,69 @@ def _is_slug_link_only_text_diff(expected_text: str, actual_text: str) -> bool:
     return True
 
 
+def _resolve_sync_base_sha(
+    repo: Path,
+    *,
+    target_sha: str,
+    base_sha: str,
+    base_branch_ref: str | None,
+    runner: CommandRunner = default_runner,
+) -> str | None:
+    """Resolve the sync_base commit when the base branch advanced past Base."""
+    if base_branch_ref is not None:
+        proc = _git(["merge-base", target_sha, base_branch_ref], repo=repo, runner=runner)
+        if proc.returncode != 0:
+            return None
+        sync_sha = proc.stdout.strip()
+        return sync_sha if sync_sha and sync_sha != base_sha else None
+    if _resolve_commit_optional(repo, f"{target_sha}^2", runner=runner) is not None:
+        sync_sha = _resolve_commit_optional(repo, f"{target_sha}^1", runner=runner)
+        return sync_sha if sync_sha and sync_sha != base_sha else None
+    return None
+
+
+def _resolve_merged_declared_baseline(
+    repo: Path,
+    *,
+    base_sha: str,
+    sync_base_sha: str | None,
+    rel_path: str,
+    audited_text: str | None,
+    runner: CommandRunner = default_runner,
+) -> tuple[str | None, bool]:
+    """Compute the 3-way merged baseline for a non-Decision-Record declared file."""
+    if sync_base_sha is None:
+        return audited_text, False
+    base_text = _git_show_optional(repo, base_sha, rel_path, runner=runner)
+    sync_text = _git_show_optional(repo, sync_base_sha, rel_path, runner=runner)
+    if sync_text == base_text or sync_text == audited_text:
+        return audited_text, False
+    if audited_text is None or base_text is None or sync_text is None:
+        return None, True
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        audited_file = tmp_root / "audited"
+        base_file = tmp_root / "base"
+        sync_file = tmp_root / "sync"
+        audited_file.write_text(audited_text, encoding="utf-8")
+        base_file.write_text(base_text, encoding="utf-8")
+        sync_file.write_text(sync_text, encoding="utf-8")
+        proc = _git(
+            ["merge-file", "-p", str(audited_file), str(base_file), str(sync_file)],
+            repo=repo,
+            runner=runner,
+        )
+        if proc.returncode != 0:
+            return None, True
+        return proc.stdout, False
+
+
 def check_declared_files_gate(
     repo: Path,
     *,
     target_commit: str,
     gate_input: DeclaredFilesGateInput,
+    base_branch_ref: str | None = None,
     runner: CommandRunner = default_runner,
 ) -> DeclaredFilesGateResult:
     """Verify audited bindings and confirm declared files hold only slug links and Mechanical Repairs."""
@@ -2323,20 +2550,46 @@ def check_declared_files_gate(
 
     findings: list[str] = []
     first_code: str | None = None
+    sync_base_sha = _resolve_sync_base_sha(
+        repo,
+        target_sha=target_sha,
+        base_sha=base_sha,
+        base_branch_ref=base_branch_ref,
+        runner=runner,
+    )
 
     for rel_path in declared_files:
         audited_text = _git_show_optional(repo, logged_sha, rel_path, runner=runner)
         target_text = _git_show_optional(repo, target_sha, rel_path, runner=runner)
-        if audited_text == target_text:
-            continue
         if _DECISION_RECORD_RE.search(rel_path) is not None:
+            if audited_text == target_text:
+                continue
             findings.append(
                 f"decision_record_modified: declared Decision Record {rel_path!r} differs from audited head {logged_sha}"
             )
             if first_code is None:
                 first_code = "decision_record_modified"
             continue
-        if audited_text is None or target_text is None:
+        if audited_text == target_text and sync_base_sha is None:
+            continue
+        baseline_text, merge_conflict = _resolve_merged_declared_baseline(
+            repo,
+            base_sha=base_sha,
+            sync_base_sha=sync_base_sha,
+            rel_path=rel_path,
+            audited_text=audited_text,
+            runner=runner,
+        )
+        if merge_conflict:
+            findings.append(
+                f"declared_file_modified: 3-way merge conflict on declared file {rel_path!r} between audited head {logged_sha} and {sync_base_sha}"
+            )
+            if first_code is None:
+                first_code = "declared_file_modified"
+            continue
+        if baseline_text is None and target_text is None:
+            continue
+        if baseline_text is None or target_text is None:
             findings.append(
                 f"declared_file_modified: declared file {rel_path!r} presence differs between audited head {logged_sha} and {target_sha}"
             )
@@ -2344,7 +2597,7 @@ def check_declared_files_gate(
                 first_code = "declared_file_modified"
             continue
 
-        repaired_text = audited_text
+        repaired_text = baseline_text
         for repair in repairs_by_path.get(rel_path, ()):
             if (
                 repair.kind in MECHANICAL_REPAIR_KINDS
@@ -2908,7 +3161,7 @@ def run_rebase_check(
 class RoundLaunchResult:
     """Result of launching one Author, Fixer, or Verifier Round via launch assembly."""
 
-    status: str  # "launched" | "cap_reached"
+    status: str  # "launched" | "cap_reached" | "oversized_changeset"
     release_change: bool
     subsection: str
     role: str
@@ -2918,19 +3171,24 @@ class RoundLaunchResult:
     agent: str | None
     prompt_text: str | None
     launch_prompt: LaunchPrompt | None
+    requires_coherence_split: bool = False
+    changed_files: int | None = None
+    net_diff_lines: int | None = None
+    max_files: int | None = None
+    max_diff_lines: int | None = None
+    reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "status": self.status,
-            "release_change": self.release_change,
-            "subsection": self.subsection,
-            "role": self.role,
-            "move": self.move,
-            "round_number": self.round_number,
-            "round_cap": self.round_cap,
-            "agent": self.agent,
-            "prompt_text": self.prompt_text,
+        out: dict[str, Any] = {
+            "status": self.status, "release_change": self.release_change, "subsection": self.subsection,
+            "role": self.role, "move": self.move, "round_number": self.round_number, "round_cap": self.round_cap,
+            "agent": self.agent, "prompt_text": self.prompt_text, "requires_coherence_split": self.requires_coherence_split,
         }
+        if self.changed_files is not None:
+            out.update({"changed_files": self.changed_files, "net_diff_lines": self.net_diff_lines, "max_files": self.max_files, "max_diff_lines": self.max_diff_lines})
+        if self.reason is not None:
+            out["reason"] = self.reason
+        return out
 
 
 def run_round(
@@ -2943,12 +3201,17 @@ def run_round(
     round_cap: int,
     role: str,
     move: str,
+    base_commit: str | None = None,
     commit: str | None = None,
     earlier_artifacts: str | None = None,
     earlier_verdicts: str | None = None,
     fixer_instructions: str | None = None,
     launcher_reasoning: str | None = None,
     query_output: str | None = None,
+    oversized_override: Mapping[str, Any] | Path | str | None = None,
+    max_files: int | None = None,
+    max_diff_lines: int | None = None,
+    orchestration_config: Path | None = None,
     runner: CommandRunner = default_runner,
 ) -> RoundLaunchResult:
     """Launch one Author, Fixer, or Verifier Round in record order through launch assembly."""
@@ -2984,6 +3247,15 @@ def run_round(
         raise ApplyError(
             f"apply round launches only author, fixer, or verifier; got {role!r}"
         )
+
+    if normalized_role == "verifier" and base_commit is not None and commit is not None:
+        sr = check_changeset_size(repo, base_ref=base_commit, head_ref=commit, max_files=max_files, max_diff_lines=max_diff_lines, oversized_override=oversized_override, orchestration_config=orchestration_config, runner=runner)
+        if not sr.admitted:
+            return RoundLaunchResult(
+                status="oversized_changeset", release_change=False, subsection=current_subsection, role=normalized_role, move=move,
+                round_number=round_number, round_cap=round_cap, agent=None, prompt_text=None, launch_prompt=None, requires_coherence_split=True,
+                changed_files=sr.changed_files, net_diff_lines=sr.net_diff_lines, max_files=sr.max_files, max_diff_lines=sr.max_diff_lines, reason=sr.reason,
+            )
 
     prompt = assemble_launch_prompt(
         normalized_role,
@@ -3482,7 +3754,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--role", choices=("author", "fixer", "verifier"), required=True
     )
     p_round.add_argument("--move", required=True)
+    p_round.add_argument("--base-commit")
     p_round.add_argument("--commit")
+    p_round.add_argument("--oversized-override-file", type=Path)
+    p_round.add_argument("--max-files", type=int)
+    p_round.add_argument("--max-diff-lines", type=int)
     p_round.add_argument("--earlier-artifacts-file", type=Path)
     p_round.add_argument("--earlier-verdicts-file", type=Path)
     p_round.add_argument("--query-output-file", type=Path)
@@ -3548,6 +3824,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pr.add_argument("--write-permission", action="store_true")
     p_pr.add_argument("--product-part-file", type=Path)
     p_pr.add_argument("--policy-file", type=Path)
+    p_pr.add_argument("--oversized-override-file", type=Path)
+    p_pr.add_argument("--max-files", type=int)
+    p_pr.add_argument("--max-diff-lines", type=int)
     p_pr.add_argument("--format", choices=("text", "json"), default="json")
 
     p_merge = sub.add_parser(
@@ -3620,7 +3899,11 @@ def main(
                 round_cap=args.round_cap,
                 role=args.role,
                 move=args.move,
+                base_commit=args.base_commit,
                 commit=args.commit,
+                oversized_override=args.oversized_override_file,
+                max_files=args.max_files,
+                max_diff_lines=args.max_diff_lines,
                 earlier_artifacts=(
                     args.earlier_artifacts_file.read_text(encoding="utf-8")
                     if args.earlier_artifacts_file is not None
@@ -3746,6 +4029,9 @@ def main(
                 has_write_permission=args.write_permission,
                 scratch_dir=args.scratch_dir,
                 policy=policy,
+                oversized_override=args.oversized_override_file,
+                max_files=args.max_files,
+                max_diff_lines=args.max_diff_lines,
                 runner=runner,
             ).to_dict()
         else:

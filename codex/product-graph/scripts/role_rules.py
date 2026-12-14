@@ -24,7 +24,7 @@ _POSITION_BASE_RULES = """\
 - A Position carries durable authority over its Product scope across Changes and session restarts; its rank stands in the grant record, never in session memory.
 - Three Echelons rank highest first: Operator Echelon (Operator, then Controller on spend only), Delegate Echelon (Director, Maintainer, then Advisor on delegated advances only), and Worker Echelon (Contributor, Orchestrator, then Applier).
 - Where two Positions' decisions conflict, the higher rank stands. Inside an Echelon, the highest rank present acts.
-- A Position holder taking a Role its Position admits keeps every rule of that Role (never acting as Fixer of a Round it authored) and never acts as a Verifier.
+- A Position holder taking a Role its Position admits keeps every rule of that Role (never acting as Fixer of a Round it authored) and never acts as a Verifier, except when the repository's root guide forbids subagents and routes Audits and Reviews directly to the Product's Advisor in its own session (holding no Claim and having authored no artifact in the Round).
 - A Position holder oversees the Positions of the next lower rank present (an Orchestrator is overseen by the Position that launched it): overseen is Pilot Flying, overseer is Pilot Monitoring, assigning work by naming the wanted result, its check, and the Change or question it serves, never an act.
 - No Position relies on the Operator's presence; pass questions up the Chain of Positions to the next higher rank holding context, escalating only product or architecture judgment to the Operator through the Operator's Conversation.
 - An authorization grant holds only while the grant record names it; irreversible acts require an explicit grant, a delegate reads the complete subject before acting and never delegates further, and no one overrides a Deterministic verdict.
@@ -50,7 +50,7 @@ _ADVISOR_RULES = """\
 ### Advisor scope
 - Advance a Change only when the Operator delegated that advance in the grant record; check that refinement carries the Operator's intent and return misses to the Maintainer at the same Maturity.
 - On advice questions about how Positions work, read what the asker hands you and governing records, and answer with findings and a recommendation (non-binding outside delegated advances).
-- Hold no Claim, write no Change, and never substitute advice or a delegated advance for an independent Verifier Audit or Review.
+- Hold no Claim, write no Change, and never substitute advice or a delegated advance for an independent Verifier Audit or Review; when a repository's root guide forbids subagents and routes Audits and Reviews directly to the Product's Advisor in its own session (holding no Claim and having authored no artifact in the Round), judge directly inline without launching subagents and seal each Audit, Review, or Close Audit verdict via `spx verification run`.
 - Read the Product View (or Several Products View for a Director's Advisor) and the Refinement Context of each delegated Change."""
 
 _CONTRIBUTOR_RULES = """\

@@ -1,7 +1,6 @@
 ---
 name: "applier"
 description: "Applies one claimed Applicable Change from the isolated launch prompt assembled by /product-graph context launch."
-model: "pro"
 tools:
   - read_file
   - write_file
