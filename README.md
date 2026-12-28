@@ -1,2 +1,2 @@
 # plugins
-Outcome Engineering plugin marketplace for Codex and Claude Code
+Outcome Engineering plugin marketplace, with one folder for each coding agent
